@@ -45,7 +45,7 @@ with st.sidebar:
     st.header("TEST SETTINGS")
     symbol_label = st.selectbox("Market", ["XAU/USD", "BTC/USD"])
     symbol = symbol_label
-    min_score = st.slider("Minimum setup score", 50, 100, 75, 5)
+    min_score = st.slider("Minimum setup score", 50, 100, 60, 5)
     sweep_lookback = st.slider("Liquidity sweep lookback (M15 candles)", 3, 12, 8)
     st.markdown("---")
     st.caption("The app reads TWELVE_DATA_API_KEY from Streamlit Secrets.")
@@ -174,25 +174,37 @@ def analyze(data, sweep_lookback, min_score):
         "H1": trend_state(h1),
         "M15": trend_state(m15),
     }
-    direction = None
-    if trends["D1"] == trends["H4"] == "BULLISH":
+
+    # D1 defines the directional bias. H4 may be aligned or temporarily
+    # mixed, but an opposite H4 trend is still a hard block.
+    if trends["D1"] == "BULLISH":
         direction = "BUY"
-    elif trends["D1"] == trends["H4"] == "BEARISH":
+        opposite = "BEARISH"
+    elif trends["D1"] == "BEARISH":
         direction = "SELL"
+        opposite = "BULLISH"
+    else:
+        direction = None
+        opposite = None
 
     if direction is None:
         return {
             "valid": False, "direction": None, "score": 0,
             "trends": trends,
             "reasons": [
-                f"Trend Lock failed: D1 is {trends['D1']} while H4 is {trends['H4']}.",
-                "Wait until D1 and H4 align in the same direction."
+                f"Daily bias is MIXED (D1={trends['D1']}).",
+                "Wait for D1 to establish a clear bullish or bearish bias."
             ],
-            "watch": "No trade until the higher-timeframe trend lock is aligned.",
+            "watch": "No trade while the daily direction is unclear.",
             "m15": m15
         }
 
+    h4_ok = trends["H4"] == ("BULLISH" if direction == "BUY" else "BEARISH")
+    h4_mixed = trends["H4"] == "MIXED"
+    h4_allowed = h4_ok or h4_mixed
     h1_ok = trends["H1"] == ("BULLISH" if direction == "BUY" else "BEARISH")
+    m15_ok = trends["M15"] == ("BULLISH" if direction == "BUY" else "BEARISH")
+
     sweep_ok, sweep_time, sweep_level, sweep_note = find_recent_sweep(m15, direction, sweep_lookback)
     bos_ok, bos_note = structure_break(m15, direction)
     pd_ok, pd_label, range_low, midpoint, range_high = premium_discount(m15, direction)
@@ -203,8 +215,10 @@ def analyze(data, sweep_lookback, min_score):
     rsi_ok = (rsi < 75) if direction == "BUY" else (rsi > 25)
 
     checks = [
-        ("D1 + H4 Trend Lock", True, "Higher timeframes aligned"),
+        ("D1 directional bias", True, f"Daily bias is {trends['D1']}"),
+        ("H4 trend filter", h4_allowed, "Aligned" if h4_ok else ("Mixed — allowed only with lower-timeframe confirmation" if h4_mixed else f"Opposite H4 trend: {trends['H4']}")),
         ("H1 confirmation", h1_ok, f"H1 trend is {trends['H1']}"),
+        ("M15 confirmation", m15_ok, f"M15 trend is {trends['M15']}"),
         ("Recent liquidity sweep", sweep_ok, sweep_note),
         ("M15 structure break", bos_ok, bos_note),
         ("Premium / Discount", pd_ok, f"Price is in {pd_label}"),
@@ -212,32 +226,42 @@ def analyze(data, sweep_lookback, min_score):
         ("FVG context", fvg is not None, "Matching imbalance found" if fvg else "No matching FVG in recent 40 candles"),
     ]
     weights = {
-        "D1 + H4 Trend Lock": 20,
+        "D1 directional bias": 15,
+        "H4 trend filter": 10,
         "H1 confirmation": 15,
+        "M15 confirmation": 10,
         "Recent liquidity sweep": 20,
-        "M15 structure break": 20,
+        "M15 structure break": 15,
         "Premium / Discount": 10,
-        "RSI chase filter": 5,
-        "FVG context": 10,
+        "RSI chase filter": 3,
+        "FVG context": 2,
     }
     score = sum(weights[name] for name, ok, _ in checks if ok)
-    hard_gates = h1_ok and sweep_ok and bos_ok and pd_ok
+    # H4 MIXED receives half credit, never full trend-confirmation credit.
+    if h4_mixed:
+        score += weights["H4 trend filter"] // 2
+
+    hard_gates = h4_allowed and h1_ok and m15_ok and sweep_ok and bos_ok and pd_ok
     valid = hard_gates and score >= min_score
 
     reasons = [f"{name}: {'PASS' if ok else 'WAIT'} — {detail}" for name, ok, detail in checks]
-    if not hard_gates:
-        watch = "Wait for every hard gate: H1 alignment, a recent liquidity sweep, an M15 structure break, and the correct premium/discount half."
+    if not h4_allowed:
+        watch = f"Blocked: H4 is opposite to the D1 {direction} bias. Wait for H4 to turn aligned or mixed."
+    elif not (h1_ok and m15_ok):
+        watch = "Wait for both H1 and M15 to confirm the D1 direction. H4 MIXED alone does not create a trade."
+    elif not (sweep_ok and bos_ok and pd_ok):
+        watch = "Trend is acceptable, but wait for the remaining entry confirmations: liquidity sweep, M15 structure break, and correct premium/discount location."
     elif score < min_score:
         watch = f"Setup structure is aligned, but score {score}/100 is below your threshold {min_score}. Wait for further confirmation."
     else:
-        watch = "All experimental gates passed. This is a research signal only; verify the zone and risk manually."
+        watch = "All experimental gates passed. Research signal only; verify entry, stop, and risk manually."
 
     atr = float(last["atr"]) if pd.notna(last["atr"]) else 0.0
     fvg_text = "No matching FVG found"
     if fvg:
         fvg_text = f"{fvg[0]:,.5f} – {fvg[1]:,.5f}"
     return {
-        "valid": valid, "direction": direction, "score": score,
+        "valid": valid, "direction": direction, "score": min(score, 100),
         "trends": trends, "reasons": reasons, "watch": watch,
         "price": float(last["close"]), "rsi": rsi, "atr": atr,
         "pd_label": pd_label, "range_low": range_low,
@@ -311,10 +335,12 @@ st.line_chart(chart_df[["close", "ema20", "ema50"]], height=300)
 
 with st.expander("How this test strategy works / limitations"):
     st.markdown("""
-    - **Trend Lock:** D1 and H4 must both be bullish or both bearish.
-    - **H1 confirmation:** H1 must agree with the higher-timeframe direction.
+    - **Daily bias:** D1 must be clearly bullish or bearish.
+    - **H4 filter:** H4 may align or be MIXED; an opposite H4 trend blocks a setup. If H4 is MIXED, H1 and M15 must both confirm D1.
+    - **H1 + M15 confirmation:** both must agree with the D1 direction.
     - **Liquidity sweep:** a recent M15 candle must pierce the prior 20-candle high/low and close back inside.
     - **BOS:** the latest M15 candle must close beyond the preceding five-candle range.
+    - **No forced signals:** the liquidity sweep, BOS, and premium/discount checks remain mandatory.
     - **Premium/Discount:** buys are allowed only in the lower half of the recent 50-candle range; sells only in the upper half.
     - **FVG:** a three-candle imbalance is scored as supporting context, not treated as proof of an institutional order.
     - The score is a rule checklist score, **not** win probability or expected return.
