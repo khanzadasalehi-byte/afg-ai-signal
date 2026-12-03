@@ -2,350 +2,1961 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, time as datetime_time
 from zoneinfo import ZoneInfo
+import html
+import json
+import hashlib
+import time
 
 # ============================================================
-# SHADOW TRADING TEST
-# Independent experimental Streamlit app.
-# Uses real Twelve Data candles. No broker orders, Telegram,
-# Supabase, or connection to the user's AFG GOLD main app.
-# Strategy logic is an experimental interpretation of visible
-# concepts in the supplied screenshots, not an official clone.
+# AFG GOLD | CRT STRATEGY
+# One-file Streamlit app. Data: Twelve Data (XAU/USD).
+# Signals are decision support, not financial advice.
 # ============================================================
 
 st.set_page_config(
-    page_title="SHADOW TRADING TEST",
-    page_icon="🌑",
+    page_title="AFG GOLD | CRT XAUUSD + BTCUSD",
+    page_icon="🟡",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-KABUL = ZoneInfo("Asia/Kabul")
-API_URL = "https://api.twelvedata.com/time_series"
-
 st.markdown("""
 <style>
-.stApp {background: radial-gradient(circle at top, #241038 0%, #10091b 42%, #080610 100%); color:#eee6ff;}
-section[data-testid="stSidebar"] {background:#100b1b;}
-div[data-testid="stMetric"] {background:#171022; border:1px solid #7546a5; padding:12px; border-radius:12px;}
-.shadow-card {background:#120c1c; border:1px solid #9b63d4; border-radius:16px; padding:20px; margin:10px 0;}
-.shadow-title {color:#c99cff; letter-spacing:3px; font-weight:800;}
-.small-muted {color:#b9a9cc; font-size:0.9rem;}
-.good {color:#66e6a6; font-weight:700;}
-.bad {color:#ff7777; font-weight:700;}
-.warn {color:#ffd479; font-weight:700;}
+:root { color-scheme: dark; }
+.stApp { background: #090611; color: #d8c9f5; }
+[data-testid="stSidebar"] { background: #17141e; border-right: 1px solid #30283b; }
+.block-container { padding-top: 1.2rem; max-width: 1100px; }
+h1,h2,h3,p,label { font-family: Georgia, 'Times New Roman', serif; }
+div[data-testid="stMetric"] { background:#100b1b; border:1px solid #30233d; padding:12px; border-radius:12px; }
+.stButton > button { width:100%; border-radius:10px; min-height:46px; font-weight:800; }
+div.stButton > button[kind="primary"] { background:#087a43; border:1px solid #29db83; color:white; }
+div.stButton > button[kind="secondary"] { background:#491b28; border:1px solid #d74b65; color:white; }
+.small-muted { color:#8d7da8; letter-spacing:2px; font-size:11px; }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🌑 SHADOW TRADING TEST")
-st.caption("Independent experimental strategy lab · Real Twelve Data candles · No automatic orders")
+# ----------------------- indicators -------------------------
 
-with st.sidebar:
-    st.header("TEST SETTINGS")
-    symbol_label = st.selectbox("Market", ["XAU/USD", "BTC/USD"])
-    symbol = symbol_label
-    min_score = st.slider("Minimum setup score", 50, 100, 60, 5)
-    sweep_lookback = st.slider("Liquidity sweep lookback (M15 candles)", 3, 12, 8)
-    st.markdown("---")
-    st.caption("The app reads TWELVE_DATA_API_KEY from Streamlit Secrets.")
-    st.caption("This test app is separate from AFG GOLD.")
+def ema(series, n):
+    return series.ewm(span=n, adjust=False).mean()
 
-def get_api_key():
-    try:
-        return st.secrets["TWELVE_DATA_API_KEY"]
-    except Exception:
-        return None
+def rsi(series, n=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/n, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/n, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
 
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_candles(symbol, interval, outputsize, api_key):
+def atr(df, n=14):
+    prev_close = df["close"].shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs()
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1/n, adjust=False).mean()
+
+def adx(df, n=14):
+    up = df["high"].diff()
+    down = -df["low"].diff()
+    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
+    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
+    a = atr(df, n).replace(0, np.nan)
+    plus_di = 100 * plus_dm.ewm(alpha=1/n, adjust=False).mean() / a
+    minus_di = 100 * minus_dm.ewm(alpha=1/n, adjust=False).mean() / a
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    return dx.ewm(alpha=1/n, adjust=False).mean()
+
+def add_indicators(df):
+    df = df.copy()
+    for n in (20, 50, 200):
+        df[f"ema{n}"] = ema(df["close"], n)
+    df["rsi"] = rsi(df["close"])
+    df["atr"] = atr(df)
+    df["adx"] = adx(df)
+    # MACD is included as an additional momentum confirmation.
+    macd_fast = ema(df["close"], 12)
+    macd_slow = ema(df["close"], 26)
+    df["macd"] = macd_fast - macd_slow
+    df["macd_signal"] = ema(df["macd"], 9)
+    return df.dropna().copy()
+
+
+def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
+    url = "https://api.twelvedata.com/time_series"
     params = {
         "symbol": symbol,
         "interval": interval,
         "outputsize": outputsize,
-        "timezone": "UTC",
         "apikey": api_key,
+        "format": "JSON",
+        "timezone": "UTC",
     }
-    response = requests.get(API_URL, params=params, timeout=25)
+    # Retry temporary Twelve Data throttling instead of immediately failing.
+    # Cached results are kept for 5 minutes to balance freshness and API usage
+    # when Streamlit reruns after widget changes or scheduled market checks.
+    response = None
+    for attempt in range(3):
+        response = requests.get(url, params=params, timeout=25)
+        if response.status_code != 429:
+            break
+        retry_after = response.headers.get("Retry-After")
+        try:
+            wait_seconds = float(retry_after) if retry_after else (20 * (attempt + 1))
+        except (TypeError, ValueError):
+            wait_seconds = 20 * (attempt + 1)
+        if attempt < 2:
+            time.sleep(min(max(wait_seconds, 5), 60))
+    if response is None:
+        raise RuntimeError("Twelve Data did not return a response")
+    if response.status_code == 429:
+        raise RuntimeError("Twelve Data rate limit (429). Cached data will be reused; please wait before retrying.")
     response.raise_for_status()
     payload = response.json()
     if "values" not in payload:
-        message = payload.get("message") or payload.get("code") or str(payload)
-        raise RuntimeError(f"Twelve Data returned no candles: {message}")
+        raise ValueError(payload.get("message", payload.get("code", "No candle data returned")))
     df = pd.DataFrame(payload["values"])
-    required = ["datetime", "open", "high", "low", "close"]
-    if not all(col in df.columns for col in required):
-        raise RuntimeError("Twelve Data response is missing candle fields.")
-    for col in ["open", "high", "low", "close"]:
+    for col in ("open", "high", "low", "close"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
-    df = df.dropna(subset=required).sort_values("datetime").reset_index(drop=True)
-    if len(df) < 60:
-        raise RuntimeError(f"Not enough candles for analysis: {len(df)}")
-    return df
+    df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
+    return df.sort_values("datetime").set_index("datetime")
 
-def add_indicators(df):
-    out = df.copy()
-    out["ema20"] = out["close"].ewm(span=20, adjust=False).mean()
-    out["ema50"] = out["close"].ewm(span=50, adjust=False).mean()
-    delta = out["close"].diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    out["rsi"] = 100 - (100 / (1 + rs))
-    prev_close = out["close"].shift(1)
-    tr = pd.concat([
-        out["high"] - out["low"],
-        (out["high"] - prev_close).abs(),
-        (out["low"] - prev_close).abs()
-    ], axis=1).max(axis=1)
-    out["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
-    return out
+@st.cache_data(ttl=15, show_spinner=False)
+def get_live_quote(api_key, symbol="XAU/USD"):
+    """Fetch the latest Twelve Data spot quote; never substitute a candle close."""
+    response = requests.get(
+        "https://api.twelvedata.com/price",
+        params={"symbol": symbol, "apikey": api_key},
+        timeout=15,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if "price" not in payload:
+        raise ValueError(payload.get("message", payload.get("code", "Live quote unavailable")))
+    value = float(payload["price"])
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError("Twelve Data returned an invalid live quote.")
+    return value, datetime.now(timezone.utc)
 
-def trend_state(df):
-    row = df.iloc[-1]
-    if row["close"] > row["ema20"] > row["ema50"]:
-        return "BULLISH"
-    if row["close"] < row["ema20"] < row["ema50"]:
-        return "BEARISH"
-    return "MIXED"
+def calculate_target_rrs(entry, stop, targets):
+    """Return the actual 1:R for each target from the same entry and stop."""
+    try:
+        entry = float(entry)
+        stop = float(stop)
+        risk = abs(entry - stop)
+        if not np.isfinite(risk) or risk <= 0:
+            return [np.nan, np.nan, np.nan]
+        values = []
+        for target in targets:
+            distance = abs(float(target) - entry)
+            values.append(distance / risk if np.isfinite(distance) else np.nan)
+        return values
+    except (TypeError, ValueError):
+        return [np.nan, np.nan, np.nan]
 
-def find_recent_sweep(df, direction, lookback):
-    # Use only completed candles. Compare each candle to the prior
-    # 20-candle range, excluding that candle.
-    start = max(20, len(df) - lookback)
-    for i in range(len(df) - 1, start - 1, -1):
-        prior = df.iloc[max(0, i-20):i]
-        candle = df.iloc[i]
-        if len(prior) < 10:
+
+def format_rr(value):
+    return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
+
+
+def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
+    """Build three progressive targets using risk, ATR and nearby confirmed structure."""
+    risk = abs(float(entry) - float(stop))
+    atr_value = max(float(atr_value), 1e-9)
+    if not np.isfinite(risk) or risk <= 0:
+        raise ValueError("Cannot calculate targets without a valid stop distance.")
+    # Minimum progressions; structure may provide a nearer realistic level,
+    # but never below these risk/volatility floors.
+    floors = [max(1.0 * risk, 0.8 * atr_value),
+              max(1.8 * risk, 1.6 * atr_value),
+              max(2.7 * risk, 2.5 * atr_value)]
+    caps = [max(1.8 * risk, 1.5 * atr_value),
+            max(2.8 * risk, 2.5 * atr_value),
+            max(4.0 * risk, 3.8 * atr_value)]
+    levels = []
+    for value in structural_levels or ():
+        try:
+            value = float(value)
+            distance = (value - float(entry)) * int(direction)
+            if np.isfinite(value) and distance > 0:
+                levels.append(distance)
+        except (TypeError, ValueError):
             continue
-        prior_high = prior["high"].max()
-        prior_low = prior["low"].min()
-        if direction == "BUY" and candle["low"] < prior_low and candle["close"] > prior_low:
-            return True, candle["datetime"], float(prior_low), "Sell-side liquidity swept; candle closed back above prior low"
-        if direction == "SELL" and candle["high"] > prior_high and candle["close"] < prior_high:
-            return True, candle["datetime"], float(prior_high), "Buy-side liquidity swept; candle closed back below prior high"
-    return False, None, None, "No qualifying recent liquidity sweep"
+    levels.sort()
+    distances = []
+    for i, floor in enumerate(floors):
+        floor = max(floor, (distances[-1] + 0.15 * atr_value) if distances else 0.0)
+        cap = max(caps[i], floor)
+        structural = next((d for d in levels if floor <= d <= cap), None)
+        distance = structural if structural is not None else floor
+        distances.append(distance)
+    return [float(entry) + int(direction) * d for d in distances]
 
-def structure_break(df, direction):
-    # Latest completed candle closes beyond the preceding 5-candle range.
-    if len(df) < 10:
-        return False, "Not enough M15 candles for structure check"
-    last = df.iloc[-1]
-    prior = df.iloc[-6:-1]
-    if direction == "BUY":
-        ok = last["close"] > prior["high"].max()
-        return bool(ok), "M15 close broke above the previous 5-candle high" if ok else "Waiting for M15 close above recent swing high"
-    ok = last["close"] < prior["low"].min()
-    return bool(ok), "M15 close broke below the previous 5-candle low" if ok else "Waiting for M15 close below recent swing low"
 
-def premium_discount(df, direction):
-    sample = df.tail(50)
-    high = float(sample["high"].max())
-    low = float(sample["low"].min())
-    mid = (high + low) / 2
-    price = float(df.iloc[-1]["close"])
-    if direction == "BUY":
-        ok = price <= mid
-        label = "DISCOUNT" if ok else "PREMIUM"
+def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
+    """Rebase MARKET risk levels and the LIMIT reachability check on the live quote."""
+    price = float(quote)
+    volatility = float(signal["atr"])
+    closed = entry_candles.iloc[:-1]
+    if len(closed) < 8 or not np.isfinite(volatility) or volatility <= 0:
+        raise ValueError("Not enough completed candles to calculate risk from the live quote.")
+    direction = 1 if signal["side"] == "BUY" else -1
+    if direction > 0:
+        swing = float(closed["low"].tail(8).min())
+        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
     else:
-        ok = price >= mid
-        label = "PREMIUM" if ok else "DISCOUNT"
-    return ok, label, low, mid, high
+        swing = float(closed["high"].tail(8).max())
+        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
+    signal["price"] = price
+    signal["sl"] = price - direction * risk
+    signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
+                                      signal.get("target_levels", ()))
+    target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
+    signal["target_rrs"] = target_rrs
+    signal["rr"] = format_rr(target_rrs[1])
+    signal["entry_low"] = price - 0.12 * volatility
+    signal["entry_high"] = price + 0.12 * volatility
+    signal["live_quote_time"] = quote_time
+    signal["live_quote_source"] = "Twelve Data /price"
+    return signal
 
-def find_fvg(df, direction):
-    # Three-candle imbalance scan. Return the most recent matching zone.
-    found = None
-    start = max(2, len(df) - 40)
-    for i in range(start, len(df)):
-        a = df.iloc[i-2]
-        c = df.iloc[i]
-        if direction == "BUY" and c["low"] > a["high"]:
-            found = (float(a["high"]), float(c["low"]), c["datetime"])
-        elif direction == "SELL" and c["high"] < a["low"]:
-            found = (float(c["high"]), float(a["low"]), c["datetime"])
-    return found
+# ----------------------- strategy ----------------------------
 
-def analyze(data, sweep_lookback, min_score):
-    d1, h4, h1, m15 = [add_indicators(x) for x in data]
-    trends = {
-        "D1": trend_state(d1),
-        "H4": trend_state(h4),
-        "H1": trend_state(h1),
-        "M15": trend_state(m15),
-    }
 
-    # D1 defines the directional bias. H4 may be aligned or temporarily
-    # mixed, but an opposite H4 trend is still a hard block.
-    if trends["D1"] == "BULLISH":
-        direction = "BUY"
-        opposite = "BEARISH"
-    elif trends["D1"] == "BEARISH":
-        direction = "SELL"
-        opposite = "BULLISH"
-    else:
-        direction = None
-        opposite = None
+def market_session_statuses(now_utc):
+    london = now_utc.astimezone(ZoneInfo("Europe/London"))
+    new_york = now_utc.astimezone(ZoneInfo("America/New_York"))
+    tokyo = now_utc.astimezone(ZoneInfo("Asia/Tokyo"))
 
-    if direction is None:
-        return {
-            "valid": False, "direction": None, "score": 0,
-            "trends": trends,
-            "reasons": [
-                f"Daily bias is MIXED (D1={trends['D1']}).",
-                "Wait for D1 to establish a clear bullish or bearish bias."
-            ],
-            "watch": "No trade while the daily direction is unclear.",
-            "m15": m15
-        }
+    asia_open = 9 <= tokyo.hour < 18
+    london_open = 8 <= london.hour < 17
+    ny_open = 8 <= new_york.hour < 17
 
-    h4_ok = trends["H4"] == ("BULLISH" if direction == "BUY" else "BEARISH")
-    h4_mixed = trends["H4"] == "MIXED"
-    h4_allowed = h4_ok or h4_mixed
-    h1_ok = trends["H1"] == ("BULLISH" if direction == "BUY" else "BEARISH")
-    m15_ok = trends["M15"] == ("BULLISH" if direction == "BUY" else "BEARISH")
+    overlap = london_open and ny_open
 
-    sweep_ok, sweep_time, sweep_level, sweep_note = find_recent_sweep(m15, direction, sweep_lookback)
-    bos_ok, bos_note = structure_break(m15, direction)
-    pd_ok, pd_label, range_low, midpoint, range_high = premium_discount(m15, direction)
-    fvg = find_fvg(m15, direction)
-
-    last = m15.iloc[-1]
-    rsi = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
-    rsi_ok = (rsi < 75) if direction == "BUY" else (rsi > 25)
-
-    checks = [
-        ("D1 directional bias", True, f"Daily bias is {trends['D1']}"),
-        ("H4 trend filter", h4_allowed, "Aligned" if h4_ok else ("Mixed — allowed only with lower-timeframe confirmation" if h4_mixed else f"Opposite H4 trend: {trends['H4']}")),
-        ("H1 confirmation", h1_ok, f"H1 trend is {trends['H1']}"),
-        ("M15 confirmation", m15_ok, f"M15 trend is {trends['M15']}"),
-        ("Recent liquidity sweep", sweep_ok, sweep_note),
-        ("M15 structure break", bos_ok, bos_note),
-        ("Premium / Discount", pd_ok, f"Price is in {pd_label}"),
-        ("RSI chase filter", rsi_ok, f"M15 RSI = {rsi:.1f}"),
-        ("FVG context", fvg is not None, "Matching imbalance found" if fvg else "No matching FVG in recent 40 candles"),
-    ]
-    weights = {
-        "D1 directional bias": 15,
-        "H4 trend filter": 10,
-        "H1 confirmation": 15,
-        "M15 confirmation": 10,
-        "Recent liquidity sweep": 20,
-        "M15 structure break": 15,
-        "Premium / Discount": 10,
-        "RSI chase filter": 3,
-        "FVG context": 2,
-    }
-    score = sum(weights[name] for name, ok, _ in checks if ok)
-    # H4 MIXED receives half credit, never full trend-confirmation credit.
-    if h4_mixed:
-        score += weights["H4 trend filter"] // 2
-
-    hard_gates = h4_allowed and h1_ok and m15_ok and sweep_ok and bos_ok and pd_ok
-    valid = hard_gates and score >= min_score
-
-    reasons = [f"{name}: {'PASS' if ok else 'WAIT'} — {detail}" for name, ok, detail in checks]
-    if not h4_allowed:
-        watch = f"Blocked: H4 is opposite to the D1 {direction} bias. Wait for H4 to turn aligned or mixed."
-    elif not (h1_ok and m15_ok):
-        watch = "Wait for both H1 and M15 to confirm the D1 direction. H4 MIXED alone does not create a trade."
-    elif not (sweep_ok and bos_ok and pd_ok):
-        watch = "Trend is acceptable, but wait for the remaining entry confirmations: liquidity sweep, M15 structure break, and correct premium/discount location."
-    elif score < min_score:
-        watch = f"Setup structure is aligned, but score {score}/100 is below your threshold {min_score}. Wait for further confirmation."
-    else:
-        watch = "All experimental gates passed. Research signal only; verify entry, stop, and risk manually."
-
-    atr = float(last["atr"]) if pd.notna(last["atr"]) else 0.0
-    fvg_text = "No matching FVG found"
-    if fvg:
-        fvg_text = f"{fvg[0]:,.5f} – {fvg[1]:,.5f}"
     return {
-        "valid": valid, "direction": direction, "score": min(score, 100),
-        "trends": trends, "reasons": reasons, "watch": watch,
-        "price": float(last["close"]), "rsi": rsi, "atr": atr,
-        "pd_label": pd_label, "range_low": range_low,
-        "midpoint": midpoint, "range_high": range_high,
-        "sweep_time": sweep_time, "sweep_level": sweep_level,
-        "fvg_text": fvg_text, "m15": m15,
+        "Asia": asia_open,
+        "London": london_open and not overlap,
+        "New York": ny_open and not overlap,
+        "London–New York Overlap": overlap,}
+    
+def market_session(now_utc):
+    statuses = market_session_statuses(now_utc)
+
+    if statuses["London–New York Overlap"]:
+        return "London–New York Overlap", True
+    if statuses["London"]:
+        return "London", True
+    if statuses["New York"]:
+        return "New York", True
+    if statuses["Asia"]:
+        return "Asia", True
+
+    return "Asia", False
+def gold_market_is_open(now_utc):
+    """Conservative spot-gold schedule in New York time; not a holiday feed."""
+    ny = now_utc.astimezone(ZoneInfo("America/New_York"))
+    # Typical OTC gold weekly close: Friday 17:00 NY through Sunday 18:00 NY.
+    if ny.weekday() == 5:
+        return False, "WEEKEND MARKET CLOSURE"
+    if ny.weekday() == 4 and ny.hour >= 17:
+        return False, "WEEKEND MARKET CLOSURE"
+    if ny.weekday() == 6 and ny.hour < 18:
+        return False, "WEEKEND MARKET CLOSURE"
+    # Common daily maintenance break, subject to broker/provider schedule.
+    if ny.weekday() < 5 and ny.hour == 17:
+        return False, "DAILY MAINTENANCE WINDOW"
+    return True, "MARKET OPEN"
+
+
+def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_time=None):
+    """Build a unique key while parsing candle_time as one valid timestamp."""
+    candle_stamp = pd.Timestamp(candle_time).isoformat()
+    publication_stamp = (
+        pd.Timestamp(publication_time).isoformat()
+        if publication_time is not None else ""
+    )
+    raw = f"{asset}|{profile}|{side}|{candle_stamp}|{publication_stamp}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
+                 entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD"):
+    """CRT-only engine: sweep of the prior completed candle range, reclaim, and HTF confirmation."""
+    a, b, c = add_indicators(entry_df), add_indicators(trend_df), add_indicators(confirm_df)
+    if min(len(a), len(b), len(c)) < 5:
+        raise ValueError("Not enough historical candles for CRT calculations.")
+
+    # Only completed candles are used. The reference is the completed candle immediately
+    # before the sweep candle; the still-forming final candle is ignored.
+    x, ref = a.iloc[-2], a.iloc[-3]
+    trend_bar, confirm_bar = b.iloc[-2], c.iloc[-2]
+    now = datetime.now(timezone.utc)
+    session, in_session = market_session(now)
+    market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
+
+    atr_now = float(x.atr)
+    if not np.isfinite(atr_now) or atr_now <= 0:
+        raise ValueError("ATR could not be calculated from completed candles.")
+    ref_high, ref_low = float(ref.high), float(ref.low)
+    ref_range = ref_high - ref_low
+    if not np.isfinite(ref_range) or ref_range <= 0:
+        raise ValueError("CRT reference candle has an invalid range.")
+
+    candle_range = max(float(x.high - x.low), 1e-12)
+    body_ratio = abs(float(x.close - x.open)) / candle_range
+    close_location = (float(x.close - x.low) / candle_range)
+    # A real sweep must trade beyond the reference extreme and close back inside its range.
+    # A small ATR-scaled tolerance avoids counting tiny spread/noise penetrations.
+    sweep_buffer = max(0.02 * atr_now, 1e-9)
+    swept_low = float(x.low) < ref_low - sweep_buffer
+    swept_high = float(x.high) > ref_high + sweep_buffer
+    bullish_reclaim = bool(swept_low and ref_low < float(x.close) < ref_high and x.close > x.open)
+    bearish_reclaim = bool(swept_high and ref_low < float(x.close) < ref_high and x.close < x.open)
+    bullish_candle_quality = bool(close_location >= 0.60 and body_ratio >= 0.30)
+    bearish_candle_quality = bool(close_location <= 0.40 and body_ratio >= 0.30)
+
+    def directional_confirmation(bar, side):
+        bar_range = max(float(bar.high - bar.low), 1e-12)
+        loc = (float(bar.close - bar.low) / bar_range)
+        if side == "BUY":
+            return bool(bar.close > bar.open and loc >= 0.50)
+        return bool(bar.close < bar.open and loc <= 0.50)
+
+    buy_trend_confirm = directional_confirmation(trend_bar, "BUY")
+    sell_trend_confirm = directional_confirmation(trend_bar, "SELL")
+    buy_htf_confirm = directional_confirmation(confirm_bar, "BUY")
+    sell_htf_confirm = directional_confirmation(confirm_bar, "SELL")
+    volatility_ok = bool(0.05 <= (atr_now / max(float(x.close), 1e-12) * 100) <= 3.5)
+    adx_ok = bool(float(x.adx) >= float(min_adx))
+
+    buy_checks = {
+        "Sweep below previous candle low": bool(swept_low),
+        "Close reclaimed inside reference range": bool(bullish_reclaim),
+        "Bullish rejection candle quality": bool(bullish_candle_quality),
+        f"{trend_label} bullish confirmation": bool(buy_trend_confirm),
+        f"{confirm_label} bullish confirmation": bool(buy_htf_confirm),
+        "ADX / market activity filter": adx_ok,
+        "Volatility acceptable": volatility_ok,
+    }
+    sell_checks = {
+        "Sweep above previous candle high": bool(swept_high),
+        "Close reclaimed inside reference range": bool(bearish_reclaim),
+        "Bearish rejection candle quality": bool(bearish_candle_quality),
+        f"{trend_label} bearish confirmation": bool(sell_trend_confirm),
+        f"{confirm_label} bearish confirmation": bool(sell_htf_confirm),
+        "ADX / market activity filter": adx_ok,
+        "Volatility acceptable": volatility_ok,
+    }
+    # CRT score weights the sweep/reclaim most heavily; HTF candles confirm context.
+    weights = [25, 25, 15, 10, 15, 5, 5]
+    def score_checks(checks):
+        return int(round(100 * sum(w for w, ok in zip(weights, checks.values()) if ok) / sum(weights)))
+
+    buy_score, sell_score = score_checks(buy_checks), score_checks(sell_checks)
+    side = "WAIT"
+    score = 0
+    checks = {}
+    if bullish_reclaim and bullish_candle_quality and buy_htf_confirm and buy_score >= min_score and buy_score > sell_score:
+        side, score, checks = "BUY", buy_score, buy_checks
+    elif bearish_reclaim and bearish_candle_quality and sell_htf_confirm and sell_score >= min_score and sell_score > buy_score:
+        side, score, checks = "SELL", sell_score, sell_checks
+
+    if use_session and not in_session:
+        side = "WAIT"
+    if not market_open:
+        side = "WAIT"
+    if side == "WAIT":
+        score = 0
+
+    price = float(x.close)
+    closed_a = a.iloc[:-1]
+    risk_candles = closed_a.tail(20)
+    if len(risk_candles) < 5:
+        raise ValueError("Not enough completed candles to calculate CRT risk levels.")
+    lows = pd.to_numeric(closed_a["low"], errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(closed_a["high"], errors="coerce").to_numpy(dtype=float)
+    pivot_lows = [lows[i] for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
+    pivot_highs = [highs[i] for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
+    below = [v for v in pivot_lows[-30:] if v < price]
+    above = [v for v in pivot_highs[-30:] if v > price]
+    support = max(below) if below else float(risk_candles.low.tail(12).min())
+    resistance = min(above) if above else float(risk_candles.high.tail(12).max())
+
+    if side == "BUY":
+        # Stop is beyond the actual sweep wick, not an arbitrary EMA level.
+        sl = min(float(x.low), ref_low) - max(0.15 * atr_now, 0.02 * ref_range)
+        direction = 1
+        entry_low, entry_high = price - 0.12 * atr_now, price + 0.12 * atr_now
+        crt_target = ref_high
+    elif side == "SELL":
+        sl = max(float(x.high), ref_high) + max(0.15 * atr_now, 0.02 * ref_range)
+        direction = -1
+        entry_low, entry_high = price - 0.12 * atr_now, price + 0.12 * atr_now
+        crt_target = ref_low
+    else:
+        sl = entry_low = entry_high = np.nan
+        direction = 0
+        crt_target = np.nan
+
+    if side != "WAIT":
+        # Opposite edge of the swept reference range is supplied as a structural target.
+        target_levels = [crt_target] + [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)]
+        tps = adaptive_targets(price, sl, direction, atr_now, target_levels)
+        rr_values = calculate_target_rrs(price, sl, tps)
+        rr_text, invalidation = format_rr(rr_values[1]), sl
+        grade = "A" if score >= 90 else "B" if score >= 75 else "C"
+        risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 75 else "HIGHER RISK"
+        reason = "CRT liquidity sweep + reclaim + higher-timeframe candle confirmation"
+    else:
+        tps = [np.nan, np.nan, np.nan]
+        rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
+        if not market_open:
+            reason = market_state
+        elif use_session and not in_session:
+            reason = "WAIT — OUTSIDE ENABLED TRADING SESSION"
+        elif not (bullish_reclaim or bearish_reclaim):
+            reason = "WAIT — NO CONFIRMED CRT LIQUIDITY SWEEP AND RECLAIM"
+        else:
+            reason = "WAIT — CRT CANDLE OR HIGHER-TIMEFRAME CONFIRMATION MISSING"
+
+    neutral_structure = {"bias": "CRT RANGE", "bos": None, "choch": None, "sweep": "LOW" if swept_low else "HIGH" if swept_high else None,
+                         "fvg": None, "order_block": None, "limit_reference_buy": np.nan,
+                         "limit_reference_sell": np.nan}
+    return {
+        "side": side, "score": score, "grade": grade, "risk_label": risk_label,
+        "session": session, "market_open": market_open, "market_state": market_state,
+        "price": price, "entry_low": entry_low, "entry_high": entry_high,
+        "sl": sl, "tps": tps, "rr": rr_text, "invalidation": invalidation,
+        "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
+        "atr": atr_now, "support_level": support, "resistance_level": resistance,
+        "target_levels": sorted(set(float(v) for v in ([crt_target] if side != "WAIT" else []) + (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v))),
+        "structure": neutral_structure, "structure_score": score, "structure_bias": "CRT BUY" if side == "BUY" else "CRT SELL" if side == "SELL" else "WAIT",
+        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
+        "limit_zone_type_buy": "CRT RANGE MIDPOINT" if side == "BUY" else None,
+        "limit_zone_type_sell": "CRT RANGE MIDPOINT" if side == "SELL" else None,
+        "trend_1h": "BULLISH" if trend_bar.close > trend_bar.open else "BEARISH" if trend_bar.close < trend_bar.open else "NEUTRAL",
+        "trend_4h": "BULLISH" if confirm_bar.close > confirm_bar.open else "BEARISH" if confirm_bar.close < confirm_bar.open else "NEUTRAL",
+        "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
+        "profile": profile, "trend_label": trend_label, "confirm_label": confirm_label,
+        "reversal_confirmed_for": None,
+        "setup_type": "CRT BULLISH RANGE RECLAIM" if side == "BUY" else "CRT BEARISH RANGE RECLAIM" if side == "SELL" else "CRT WAIT",
+        "intraday_setup_mode": None, "intraday_entry_checks": {},
+        "crt_reference_high": ref_high, "crt_reference_low": ref_low,
+        "crt_swept_high": bool(swept_high), "crt_swept_low": bool(swept_low),
+        "candle_time": a.index[-2], "signal_number": None,
     }
 
-api_key = get_api_key()
+def fmt(v):
+    return "—" if pd.isna(v) else f"{v:,.2f}"
+
+
+def directional_zone(signal, side):
+    """Return a current BUY support zone or SELL resistance zone, if valid."""
+    try:
+        price = float(signal["price"])
+        atr_value = float(signal["atr"])
+        level = float(signal.get("support_level" if side == "BUY" else "resistance_level", np.nan))
+        if not all(np.isfinite(v) for v in (price, atr_value, level)) or atr_value <= 0:
+            return None
+        half_width = max(atr_value * 0.15, abs(price) * 0.00005)
+        low, high = level - half_width, level + half_width
+        if side == "BUY" and high >= price - 0.05 * atr_value:
+            return None
+        if side == "SELL" and low <= price + 0.05 * atr_value:
+            return None
+        return (low, high)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def render_directional_zones(signal, asset_label):
+    """Show both independently calculated structural zones without inventing prices."""
+    st.markdown(f"### {asset_label} — BUY / SELL ZONES")
+    buy_zone = directional_zone(signal, "BUY")
+    sell_zone = directional_zone(signal, "SELL")
+    z1, z2 = st.columns(2)
+    with z1:
+        if buy_zone:
+            st.markdown("**🟢 BUY ZONE**")
+            st.metric("Support pullback range", f"{fmt(buy_zone[0])} — {fmt(buy_zone[1])}")
+            st.caption("Based on completed-candle swing support · valid only while price remains above the zone")
+        else:
+            st.markdown("**🟢 BUY ZONE**")
+            st.caption("No valid nearby support zone right now — no artificial level is displayed.")
+    with z2:
+        if sell_zone:
+            st.markdown("**🔴 SELL ZONE**")
+            st.metric("Resistance pullback range", f"{fmt(sell_zone[0])} — {fmt(sell_zone[1])}")
+            st.caption("Based on completed-candle swing resistance · valid only while price remains below the zone")
+        else:
+            st.markdown("**🔴 SELL ZONE**")
+            st.caption("No valid nearby resistance zone right now — no artificial level is displayed.")
+    st.caption(f"Setup mode: {signal.get('setup_type', 'TREND')} · Zones are analysis levels, not broker orders.")
+
+# ----------------------- secure settings --------------------
+
+# Prefer Streamlit Cloud Secrets so credentials survive browser refreshes.
+def secret_value(name):
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except Exception:
+        return ""
+
+api_key_secret = secret_value("TWELVE_DATA_API_KEY")
+# CRT is a separate strategy app: it must never use the Rule-Based app's
+# Supabase project or Telegram bot by fallback.
+telegram_token = secret_value("CRT_TELEGRAM_BOT_TOKEN")
+telegram_chat_id = secret_value("CRT_TELEGRAM_CHAT_ID")
+CRT_TELEGRAM_ENABLED = bool(telegram_token and telegram_chat_id)
+
+supabase_url = secret_value("CRT_SUPABASE_URL").rstrip("/")
+supabase_key = secret_value("CRT_SUPABASE_KEY")
+supabase_service_role_key = secret_value("CRT_SUPABASE_SERVICE_ROLE_KEY")
+
+def supabase_headers(prefer=None):
+    # Supabase sb_publishable_* keys are opaque API keys, not JWTs.
+    # Send them in the apikey header only; do not use them as Bearer tokens.
+    headers = {
+        "apikey": supabase_key,
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+
+def supabase_service_headers(prefer=None):
+    # Support both current sb_secret_* keys and legacy service_role JWT keys.
+    # sb_secret_* is sent only as apikey; legacy JWT keys also require Bearer auth.
+    headers = {
+        "apikey": supabase_service_role_key,
+        "Content-Type": "application/json",
+    }
+    if supabase_service_role_key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {supabase_service_role_key}"
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+    
+def supabase_ready():
+    
+    
+    return bool(supabase_url and supabase_key)
+
+def supabase_get_outcome(signal_key):
+    """Return the user-confirmed outcome for one immutable signal, if recorded."""
+    if not supabase_ready() or not signal_key:
+        return None
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signal_outcomes",
+        params={"signal_key": f"eq.{signal_key}", "select": "signal_key,outcome,recorded_at", "limit": "1"},
+        headers=supabase_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+
+def supabase_record_outcome(signal_key, outcome):
+    """Insert once; never overwrite a previously recorded user outcome."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to save trade outcomes permanently.")
+    if outcome not in ("WIN", "LOSS"):
+        raise ValueError("Outcome must be WIN or LOSS.")
+    now = datetime.now(timezone.utc).isoformat()
+    response = requests.post(
+        f"{supabase_url}/rest/v1/signal_outcomes",
+        json={"signal_key": signal_key, "outcome": outcome, "recorded_at": now},
+        headers=supabase_headers("return=representation"), timeout=15,
+    )
+    if response.status_code == 409:
+        existing = supabase_get_outcome(signal_key)
+        if existing:
+            raise RuntimeError(f"This signal already has a recorded outcome: {existing['outcome']}.")
+    response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        raise RuntimeError("Supabase did not confirm the saved outcome.")
+    return rows[0]
+
+
+def supabase_load_outcomes(limit=100):
+    if not supabase_ready():
+        return []
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signal_outcomes",
+        params={"select": "signal_key,outcome,recorded_at", "order": "recorded_at.desc", "limit": str(limit)},
+        headers=supabase_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def supabase_get_signal(signal_key):
+    if not supabase_ready():
+        return None
+    url = f"{supabase_url}/rest/v1/signals"
+    response = requests.get(
+        url,
+        params={"signal_key": f"eq.{signal_key}", "select": "*", "limit": "1"},
+        headers=supabase_headers(),
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+def supabase_load_latest_active_signal(profile, asset="XAU/USD"):
+    """Recover ACTIVE signal by BOTH asset and profile; never mix XAU with BTC."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to recover active signal snapshots.")
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signals",
+        params={
+            "select": "*",
+            "asset": f"eq.{asset}",
+            "profile": f"eq.{profile}",
+            "status": "eq.ACTIVE",
+            "order": "generated_at.desc",
+            "limit": "1",
+        },
+        headers=supabase_service_headers(),
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+
+
+def supabase_get_entry_snapshot(signal_key):
+    """Read immutable Limit snapshot through a restricted RPC."""
+    if not supabase_ready() or not signal_key:
+        return None
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/get_signal_entry_snapshot",
+        json={"p_signal_key": signal_key},
+        headers=supabase_service_headers(),
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+def calculate_limit_snapshot(signal, signal_key, created_at=None):
+    """Build a two-price LIMIT zone from completed-candle structure; derive SL/TP from its midpoint."""
+    market = float(signal["price"])
+    atr_value = float(signal["atr"])
+    side = signal["side"]
+    # A zone is a band around recent support (BUY) or resistance (SELL),
+    # with width scaled to current volatility rather than a hard-coded price.
+    half_width = max(atr_value * 0.15, abs(market) * 0.00005)
+    if side == "BUY":
+        level = float(signal.get("limit_reference_buy", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("support_level", np.nan))
+        low, high = level - half_width, level + half_width
+        available = np.isfinite(level) and high < market - 0.05 * atr_value
+        direction = 1
+        structural_sl = low - 0.35 * atr_value
+    elif side == "SELL":
+        level = float(signal.get("limit_reference_sell", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("resistance_level", np.nan))
+        low, high = level - half_width, level + half_width
+        available = np.isfinite(level) and low > market + 0.05 * atr_value
+        direction = -1
+        structural_sl = high + 0.35 * atr_value
+    else:
+        low = high = structural_sl = np.nan
+        available = False
+        direction = 0
+    row = {"signal_key": signal_key, "limit_available": bool(available),
+           "created_at": created_at or datetime.now(timezone.utc).isoformat()}
+    if available:
+        midpoint = (low + high) / 2.0
+        risk_distance = abs(midpoint - structural_sl)
+        if not np.isfinite(risk_distance) or risk_distance < 0.5 * atr_value:
+            available = False
+            row["limit_available"] = False
+        else:
+            limit_tps = adaptive_targets(midpoint, structural_sl, direction, atr_value,
+                                         signal.get("target_levels", ()))
+            row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
+                        "stop_loss": structural_sl, "tp1": limit_tps[0],
+                        "tp2": limit_tps[1], "tp3": limit_tps[2]})
+    return row
+
+def create_limit_snapshot(signal, signal_key):
+    """Persist a fixed pullback zone once; never recalculate an existing row."""
+    existing = supabase_get_entry_snapshot(signal_key)
+    if existing:
+        return existing
+    row = calculate_limit_snapshot(signal, signal_key)
+    response = requests.post(
+        f"{supabase_url}/rest/v1/signal_entry_snapshots", json=row,
+        headers=supabase_headers("return=representation"), timeout=15,
+    )
+    if response.status_code == 409:
+        found = supabase_get_entry_snapshot(signal_key)
+        if found:
+            return found
+    response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        raise RuntimeError("Supabase did not confirm the fixed Limit snapshot.")
+    return rows[0]
+
+def apply_entry_snapshot(signal, row):
+    signal["limit_snapshot"] = row
+    signal["limit_available"] = bool(row.get("limit_available"))
+    if signal["limit_available"]:
+        signal["limit_entry_low"] = float(row["entry_low"])
+        signal["limit_entry_high"] = float(row["entry_high"])
+        signal["limit_entry_mid"] = float(row["entry_mid"])
+        signal["limit_sl"] = float(row["stop_loss"])
+        signal["limit_tps"] = [float(row["tp1"]), float(row["tp2"]), float(row["tp3"])]
+    return signal
+
+def supabase_update_signal(signal_key, values):
+    """Update lifecycle fields through the restricted lifecycle RPC."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to update signal lifecycle state.")
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+
+    allowed = {
+        "status", "expires_at", "extension_count",
+        "last_review_at", "last_review_reason", "closed_at",
+    }
+    if not isinstance(values, dict) or not values or not set(values).issubset(allowed):
+        raise ValueError("Unsupported signal lifecycle update.")
+
+    payload = {
+        "p_signal_key": signal_key,
+        "p_status": values.get("status"),
+        "p_expires_at": values.get("expires_at"),
+        "p_extension_count": values.get("extension_count"),
+        "p_last_review_at": values.get("last_review_at"),
+        "p_last_review_reason": values.get("last_review_reason"),
+        "p_closed_at": values.get("closed_at"),
+    }
+
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/update_signal_lifecycle",
+        json=payload,
+        headers=supabase_service_headers(),
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        raise RuntimeError("Supabase did not update an ACTIVE signal; it may no longer be active.")
+    return rows[0]
+
+
+def stop_loss_was_hit(active_row, candles):
+    """Confirm an SL touch only from candles formed after the signal was published."""
+    try:
+        direction = str(active_row.get("direction", "")).upper()
+        stop = float(active_row["stop_loss"])
+        generated = pd.Timestamp(active_row["generated_at"])
+        idx = pd.to_datetime(candles.index, utc=True, errors="coerce")
+        generated = generated.tz_localize("UTC") if generated.tzinfo is None else generated.tz_convert("UTC")
+        later = candles.loc[idx > generated].copy()
+        # The newest Twelve Data bar can still be forming; use closed bars only.
+        if len(later) <= 1:
+            return False
+        later = later.iloc[:-1]
+        if later.empty:
+            return False
+        if direction == "BUY":
+            return bool((pd.to_numeric(later["low"], errors="coerce") <= stop).any())
+        if direction == "SELL":
+            return bool((pd.to_numeric(later["high"], errors="coerce") >= stop).any())
+    except Exception:
+        return False
+    return False
+
+
+def supabase_mark_trade_open(signal_key, opened_at):
+    """Persist the first LIMIT-zone touch (or MARKET activation) on the signal row."""
+    if not supabase_ready() or not supabase_service_role_key:
+        raise RuntimeError("Supabase is required to persist trade activation.")
+    response = requests.patch(
+        f"{supabase_url}/rest/v1/signals",
+        params={"signal_key": f"eq.{signal_key}", "status": "eq.ACTIVE"},
+        json={"trade_opened_at": pd.Timestamp(opened_at).isoformat(),
+              "last_review_at": datetime.now(timezone.utc).isoformat(),
+              "last_review_reason": "ENTRY ACTIVATED BY MARKET PRICE TOUCH"},
+        headers=supabase_service_headers("return=representation"), timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        raise RuntimeError("Supabase did not confirm trade activation.")
+    return rows[0]
+
+
+def closed_candles_after(candles, timestamp):
+    """Return completed candles strictly after a timestamp."""
+    if candles is None or len(candles) < 2:
+        return pd.DataFrame()
+    idx = pd.to_datetime(candles.index, utc=True, errors="coerce")
+    stamp = pd.Timestamp(timestamp)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    out = candles.loc[(idx > stamp)].copy()
+    # Twelve Data's newest bar may still be forming.
+    return out.iloc[:-1] if len(out) > 1 else pd.DataFrame()
+
+
+def find_limit_entry_touch(active_row, candles):
+    """Return first completed candle timestamp intersecting the two-price LIMIT zone."""
+    try:
+        low = float(active_row["zone_low"])
+        high = float(active_row["zone_high"])
+        generated = active_row["generated_at"]
+        later = closed_candles_after(candles, generated)
+        if later.empty or not np.isfinite(low) or not np.isfinite(high) or low >= high:
+            return None
+        candle_low = pd.to_numeric(later["low"], errors="coerce")
+        candle_high = pd.to_numeric(later["high"], errors="coerce")
+        touched = (candle_low <= high) & (candle_high >= low)
+        if not touched.any():
+            return None
+        return pd.Timestamp(later.index[touched.argmax()]).isoformat()
+    except Exception:
+        return None
+
+
+def limit_entry_candle_stop_hit(active_row, candles, touch_time):
+    """Treat an SL also touched in the LIMIT-entry candle as a conservative stop-out."""
+    try:
+        stamp = pd.Timestamp(touch_time)
+        idx = pd.to_datetime(candles.index, utc=True, errors="coerce")
+        stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+        matches = candles.loc[idx == stamp]
+        if matches.empty:
+            return False
+        candle = matches.iloc[0]
+        stop = float(active_row["stop_loss"])
+        direction = str(active_row.get("direction", "")).upper()
+        return float(candle["low"]) <= stop if direction == "BUY" else float(candle["high"]) >= stop
+    except Exception:
+        return False
+
+
+def terminal_trade_event(active_row, candles):
+    """Return SL or TP3 for a trade, using post-entry completed candles only.
+
+    If one OHLC candle spans both SL and TP3, SL is treated as first (conservative)
+    because candle data cannot establish the intrabar price path.
+    """
+    try:
+        direction = str(active_row.get("direction", "")).upper()
+        opened = active_row.get("trade_opened_at") or active_row.get("generated_at")
+        later = closed_candles_after(candles, opened)
+        if later.empty:
+            return None
+        sl = float(active_row["stop_loss"])
+        tp3 = float(active_row["tp3"])
+        for ts, candle in later.iterrows():
+            lo, hi = float(candle["low"]), float(candle["high"])
+            sl_hit = lo <= sl if direction == "BUY" else hi >= sl
+            tp_hit = hi >= tp3 if direction == "BUY" else lo <= tp3
+            if sl_hit:
+                return {"status": "INVALIDATED", "reason": "STOP LOSS HIT", "time": pd.Timestamp(ts).isoformat()}
+            if tp_hit:
+                return {"status": "INVALIDATED", "reason": "TP3 HIT — TARGET COMPLETED", "time": pd.Timestamp(ts).isoformat()}
+    except Exception:
+        return None
+    return None
+
+
+def profile_validity_minutes(profile):
+    """Signal lifetime and review interval for the selected trading profile."""
+    return {"Scalping": 30, "Intraday": 45, "Swing": 240}.get(str(profile), 45)
+
+
+def manage_active_signal(active_row, candles, now_utc):
+    """Manage a published signal snapshot, not a broker position.
+
+    AFG GOLD cannot know whether the user actually entered at a broker. MARKET
+    publication or a LIMIT-zone touch must therefore never lock future signals
+    until SL/TP3. The signal remains immutable for its configured validity, while
+    completed candles may close it early on SL/TP3. At expiry it is closed and a
+    fresh market evaluation is allowed.
+    """
+    validity = profile_validity_minutes(active_row.get("profile", "Intraday"))
+    expiry_value = active_row.get("expires_at")
+    expiry = pd.Timestamp(expiry_value).to_pydatetime() if expiry_value else (
+        pd.Timestamp(active_row["generated_at"]).to_pydatetime() + timedelta(minutes=validity)
+    )
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+
+    # If a signal entry was reached, inspect completed candles for terminal
+    # outcomes, but this is signal tracking only—not confirmation of a broker trade.
+    if active_row.get("trade_opened_at"):
+        event = terminal_trade_event(active_row, candles)
+        if event:
+            supabase_update_signal(active_row["signal_key"], {
+                "status": event["status"], "closed_at": event["time"],
+                "last_review_at": now_utc.isoformat(),
+                "last_review_reason": event["reason"] + "; READY FOR A NEW SIGNAL REVIEW",
+            })
+            return None, event
+
+    if expiry <= now_utc:
+        supabase_update_signal(active_row["signal_key"], {
+            "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
+            "last_review_at": now_utc.isoformat(),
+            "last_review_reason": (
+                f"{validity}-MINUTE SIGNAL VALIDITY EXPIRED; SNAPSHOT CLOSED; "
+                "BROKER POSITION IS NOT VERIFIED; READY FOR A NEW SETUP"
+            ),
+        })
+        return None, {"state": f"EXPIRED_{validity}_MINUTES"}
+
+    return active_row, {"state": "ACTIVE_SIGNAL_SNAPSHOT"}
+
+
+def restore_signal_snapshot(signal, snapshot):
+    """Display persisted prices/metadata; never recalculate an existing snapshot."""
+    signal["side"] = snapshot["direction"]
+    signal["signal_number"] = snapshot.get("signal_number")
+    signal["entry_type"] = snapshot.get("entry_type", "MARKET")
+    signal["entry_price"] = float(snapshot["entry_price"])
+    signal["price"] = float(snapshot["entry_price"])
+    signal["entry_low"] = float(snapshot["zone_low"]) if snapshot.get("zone_low") is not None else np.nan
+    signal["entry_high"] = float(snapshot["zone_high"]) if snapshot.get("zone_high") is not None else np.nan
+    signal["sl"] = float(snapshot["stop_loss"])
+    signal["invalidation"] = float(snapshot["stop_loss"])
+    signal["tps"] = [float(snapshot["tp1"]), float(snapshot["tp2"]), float(snapshot["tp3"])]
+    signal["score"] = int(round(float(snapshot["score"])))
+    signal["grade"] = snapshot.get("grade") or "—"
+    signal["risk_label"] = snapshot.get("risk_level") or "—"
+    signal["session"] = snapshot.get("session") or signal.get("session", "Asia")
+    signal["candle_time"] = pd.Timestamp(snapshot["candle_time"])
+    signal["target_rrs"] = calculate_target_rrs(
+        signal["entry_price"], signal["sl"], signal["tps"]
+    )
+    signal["rr"] = format_rr(signal["target_rrs"][1])
+    signal["reason"] = "PERSISTED SIGNAL — ORIGINAL ENTRY / SL / TP SNAPSHOT"
+    signal["live_quote_time"] = None  # Stored entry is immutable; do not label it as a fresh quote.
+    return signal
+
+
+def supabase_insert_signal(snapshot):
+    if not supabase_ready():
+        return None
+    url = f"{supabase_url}/rest/v1/signals"
+    response = requests.post(
+        url, json=snapshot,
+        headers=supabase_headers("return=representation"),
+        timeout=15,
+    )
+    # A concurrent refresh may win the UNIQUE(signal_key) insert race.
+    if response.status_code == 409:
+        existing = supabase_get_signal(snapshot["signal_key"])
+        if existing:
+            return existing
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else snapshot
+
+
+ 
+
+def supabase_publish_signal_atomic(snapshot, entry_snapshot):
+    """Create the Market row and its immutable Limit companion in one DB transaction."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required for atomic signal publication.")
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/publish_signal_snapshot",
+        json={"p_signal": snapshot, "p_entry": entry_snapshot},
+        headers=supabase_service_headers("return=representation"), timeout=20,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict):
+        raise RuntimeError("Supabase returned an invalid atomic publication response.")
+    if result.get("state") == "existing_missing_entry":
+        raise RuntimeError(
+            "This signal already exists without its original Limit snapshot. "
+            "It was not rebuilt from current market data; manual recovery is required."
+        )
+    if result.get("state") not in ("created", "existing"):
+        raise RuntimeError("Supabase did not confirm atomic signal publication.")
+    saved = result.get("signal")
+    entry = result.get("entry")
+    if not isinstance(saved, dict) or not isinstance(entry, dict):
+        raise RuntimeError("Supabase did not return both immutable signal snapshots.")
+    if saved.get("status") != "ACTIVE":
+        raise RuntimeError(
+            "This signal already exists but is no longer ACTIVE. "
+            "Republishing and Telegram notification are blocked."
+        )
+    return saved, entry
+
+
+def supabase_update_outbox(signal_key, values):
+    if not supabase_ready() or not supabase_service_role_key:
+        raise RuntimeError("Supabase service-role credential is required for Telegram outbox updates.")
+    response = requests.patch(
+        f"{supabase_url}/rest/v1/telegram_outbox",
+        params={"signal_key": f"eq.{signal_key}"}, json=values,
+        headers=supabase_service_headers("return=minimal"), timeout=15,
+    )
+    if not response.ok:
+        raise RuntimeError(
+            f"Supabase outbox update failed ({response.status_code}): "
+            f"{response.text[:1000]}"
+        )
+
+
+def telegram_outbox_send(signal_key, message):
+    """Insert a unique outbox row first; send only when this call created it."""
+    if not supabase_ready() or not supabase_service_role_key:
+        return False, "Supabase service-role credential unavailable; safe Telegram delivery is blocked."
+    if not signal_key:
+        return False, "Missing persisted signal key; Telegram delivery is blocked."
+    base = f"{supabase_url}/rest/v1/telegram_outbox"
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        ins = requests.post(
+            base,
+            params={"on_conflict": "signal_key"},
+            json={"signal_key": signal_key, "status": "PENDING",
+                  "created_at": now, "updated_at": now},
+            headers=supabase_service_headers("resolution=ignore-duplicates,return=representation"),
+            timeout=15,
+        )
+        if not ins.ok:
+            raise RuntimeError(
+                f"Supabase outbox insert failed ({ins.status_code}): "
+                f"{ins.text[:1000]}"
+            )
+        inserted = ins.json()
+        if not isinstance(inserted, list) or not inserted:
+            return False, "This signal already has an outbox record; duplicate Telegram send prevented."
+    except Exception as exc:
+        return False, f"Telegram outbox insert failed; message was not sent: {exc}"
+
+    try:
+        ok, result = send_telegram(message)
+        values = {
+            "status": "SENT" if ok else "FAILED",
+            "error": None if ok else str(result),
+            "telegram_message_id": result.get("message_id") if ok and isinstance(result, dict) else None,
+            "sent_at": datetime.now(timezone.utc).isoformat() if ok else None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        supabase_update_outbox(signal_key, values)
+        return ok, "Telegram alert sent." if ok else str(result)
+    except requests.exceptions.Timeout:
+        try:
+            supabase_update_outbox(signal_key, {
+                "status": "UNKNOWN",
+                "error": "Telegram timeout; delivery ambiguous; automatic retry blocked.",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception:
+            pass
+        return False, "UNKNOWN: Telegram timeout; automatic resend blocked to prevent duplicates."
+    except Exception as exc:
+        try:
+            supabase_update_outbox(signal_key, {
+                "status": "UNKNOWN", "error": str(exc),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception:
+            pass
+        return False, f"UNKNOWN: {exc}"
+
+def choose_entry_plan(signal, limit_candidate):
+    """Prefer a real structural LIMIT zone; use MARKET only when no valid zone exists."""
+    market_price = float(signal["price"])
+    atr_value = max(float(signal["atr"]), 1e-9)
+    if limit_candidate and limit_candidate.get("limit_available"):
+        low = float(limit_candidate.get("entry_low", np.nan))
+        high = float(limit_candidate.get("entry_high", np.nan))
+        midpoint = float(limit_candidate.get("entry_mid", np.nan))
+        stop = float(limit_candidate.get("stop_loss", np.nan))
+        targets = [float(limit_candidate.get(k, np.nan)) for k in ("tp1", "tp2", "tp3")]
+        zone_valid = (np.isfinite(low) and np.isfinite(high) and np.isfinite(midpoint)
+                      and low < high and low <= midpoint <= high
+                      and np.isfinite(stop) and all(np.isfinite(v) for v in targets))
+        distance_atr = abs(market_price - midpoint) / atr_value if zone_valid else float("inf")
+        # Prefer LIMIT when a real, validated structural pullback zone exists and is
+        # still reasonably reachable. Never fabricate a zone just to force LIMIT.
+        if zone_valid and distance_atr <= 2.25:
+            return {"entry_type": "LIMIT", "entry_price": midpoint,
+                    "zone_low": low, "zone_high": high,
+                    "stop_loss": stop, "tps": targets}
+    return {"entry_type": "MARKET", "entry_price": market_price,
+            "zone_low": market_price, "zone_high": market_price,
+            "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]]}
+
+
+def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
+    """Persist one selected entry plus the legacy companion row for DB compatibility.
+
+    Include publication time in the key so a genuinely new signal after expiry/SL
+    can receive a new signal number even when the source candle has not changed.
+    """
+    if not supabase_ready() or signal["side"] not in ("BUY", "SELL"):
+        return None
+    now = datetime.now(timezone.utc)
+    key = make_signal_key(
+        profile, signal["side"], signal["candle_time"],
+        asset=asset, publication_time=now.isoformat()
+    )
+    entry_plan = calculate_limit_snapshot(signal, key, created_at=now.isoformat())
+    selected = choose_entry_plan(signal, entry_plan)
+    snapshot = {
+        "signal_key": key, "asset": asset, "profile": profile,
+        "direction": signal["side"], "entry_type": selected["entry_type"],
+        "entry_price": selected["entry_price"],
+        "zone_low": selected["zone_low"], "zone_high": selected["zone_high"],
+        "stop_loss": selected["stop_loss"],
+        "tp1": selected["tps"][0], "tp2": selected["tps"][1], "tp3": selected["tps"][2],
+        "score": float(signal["score"]), "grade": str(signal["grade"]),
+        "risk_level": str(signal["risk_label"]), "session": str(signal["session"]),
+        "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
+        "generated_at": now.isoformat(),
+        # Every entry type, including an entered trade, expires by profile validity.
+        "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile))).isoformat(),
+        "status": "ACTIVE", "extension_count": 0,
+    }
+    # The existing Supabase RPC still requires its companion payload. It is
+    # retained privately for backward compatibility, not offered as a second entry.
+    saved, entry_row = supabase_publish_signal_atomic(snapshot, entry_plan)
+    if saved.get("asset") != asset:
+        raise RuntimeError(
+            f"Supabase returned an asset mismatch (expected {asset}, received {saved.get('asset')}). "
+            "Signal publication is blocked."
+        )
+    if str(saved.get("entry_type", selected["entry_type"])).upper() == "MARKET" and not saved.get("trade_opened_at"):
+        saved = supabase_mark_trade_open(saved["signal_key"], saved["generated_at"])
+    signal["limit_snapshot"] = entry_row
+    signal["signal_number"] = saved.get("signal_number")
+    signal["entry_type"] = saved.get("entry_type", selected["entry_type"])
+    signal["entry_price"] = float(saved["entry_price"])
+    signal["entry_low"] = float(saved["zone_low"]) if saved.get("zone_low") is not None else np.nan
+    signal["entry_high"] = float(saved["zone_high"]) if saved.get("zone_high") is not None else np.nan
+    signal["price"] = signal["entry_price"]
+    signal["sl"] = float(saved["stop_loss"])
+    signal["tps"] = [float(saved["tp1"]), float(saved["tp2"]), float(saved["tp3"])]
+    signal["target_rrs"] = calculate_target_rrs(signal["price"], signal["sl"], signal["tps"])
+    signal["rr"] = format_rr(signal["target_rrs"][1])
+    return saved
+
+
+# ----------------------- Telegram alerts --------------------
+
+def send_telegram(message):
+    if not CRT_TELEGRAM_ENABLED:
+        return False, "Telegram credentials are missing in Streamlit Secrets."
+    url = f"https://api.telegram.org/bot{telegram_token}/sendMessage"
+    try:
+        response = requests.post(
+            url,
+            data={"chat_id": telegram_chat_id, "text": message, "disable_web_page_preview": True},
+            timeout=15,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not payload.get("ok"):
+            return False, "Telegram did not accept the message. Check Chat ID and bot access."
+        return True, payload.get("result", {})
+    except Exception as exc:
+        return False, f"Telegram send failed: {exc}"
+
+def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
+    side = signal["side"]
+    label = "MARKET ENTRY" if entry_type == "MARKET" else "LIMIT ENTRY"
+    profile = str(signal.get("profile", "Intraday"))
+    profile_label = {"Scalping": "SCALPING", "Intraday": "INTRADAY", "Swing": "SWING"}.get(profile, profile.upper())
+    validity = int(signal.get("valid_minutes", profile_validity_minutes(profile)))
+    return (
+        f"🇦🇫 AFG GOLD — {label}\n"
+        f"Trading Style: {profile_label}\n"
+        f"Setup Type: {str(signal.get('setup_type', 'TREND')).upper()}\n"
+        f"Symbol: XAU/USD\nDirection: {side}\n"
+        f"Entry: {fmt(entry)}\nStop Loss: {fmt(sl)}\n"
+        f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
+        f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
+        f"Session: {signal['session']} | R:R: {signal['rr']}\n"
+        f"Strategy: CANDLE RANGE THEORY (CRT)\n"
+        f"Validity: {validity} minutes\n"
+        f"{note}\nNot financial advice. Verify price and risk before trading."
+    )
+
+st.sidebar.markdown("## 🟡 AFG GOLD")
+st.sidebar.caption("MARKET DATA & STRATEGY SETTINGS")
+api_key = api_key_secret or st.sidebar.text_input("Twelve Data API Key", type="password", help="برای ماندگاری، کلید را در Streamlit Cloud → Settings → Secrets ذخیره کن.")
+if api_key_secret:
+    st.sidebar.success("Twelve Data API key loaded from Secrets")
+st.sidebar.markdown("### STRATEGY SETTINGS")
+profile = st.sidebar.selectbox("Trading profile", ["Scalping", "Intraday", "Swing"], index=1)
+min_score = st.sidebar.slider("Minimum signal score", 40, 100, 40, 1)
+min_adx = st.sidebar.slider(
+    "Minimum ADX trend strength", 10, 35,
+    {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
+    key=f"afg_min_adx_{profile.lower()}"
+)
+use_session = st.sidebar.checkbox("London / New York session filter", value=True)
+valid_minutes = profile_validity_minutes(profile)
+st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
+st.sidebar.caption("Intraday focus: 15M entry · 1H trend · 4H confirmation | Validity 45m. Other profiles remain available.")
+st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
+st.sidebar.markdown("### NEWS EVENT SETTINGS")
+news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
+    help="زمان خبر را خودت به وقت کابل وارد کن؛ هیچ تقویم پولی یا خبر ساختگی استفاده نمی‌شود.")
+news_event_date = st.sidebar.date_input("News date (Kabul)", value=datetime.now(ZoneInfo("Asia/Kabul")).date(), key="afg_news_date")
+news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time(12, 0), key="afg_news_time")
+news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
+news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
+st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
+st.sidebar.caption("CANDLE RANGE THEORY (CRT): previous completed candle range sweep, reclaim back inside the range, rejection-candle quality and higher-timeframe candle confirmation. No trend-following or SMC engine is active.")
+st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
+st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
+st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
+st.sidebar.caption("Risk settings are rule-based. No account balance is requested.")
+refresh = st.sidebar.button("↻ RELOAD DASHBOARD", use_container_width=True)
+if refresh:
+    # Rerun the UI without forcing six immediate API requests.
+    st.rerun()
+
+# Two separate clocks:
+# - Lifecycle and expiry are checked every minute while the dashboard is open.
+# - Candle data remains cached; signal publication follows each profile's validity.
+if hasattr(st, "fragment"):
+    @st.fragment(run_every="1m")
+    def _afg_scheduled_market_check():
+        now = datetime.now(timezone.utc)
+        last_check = st.session_state.get("_afg_last_market_check")
+        if last_check is None or (now - last_check).total_seconds() >= 60:
+            st.session_state["_afg_last_market_check"] = now
+            st.session_state["_afg_market_check_label"] = now.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %H:%M:%S")
+            # Candle cache expires after 5 minutes; do not clear it here.
+            # The one-minute lifecycle rerun reuses cached market candles.
+            st.rerun()
+    _afg_scheduled_market_check()
+else:
+    st.sidebar.caption("Automatic lifecycle checks need Streamlit fragment scheduling. Dashboard reload uses cached candles.")
+
+st.sidebar.caption("Signal lifecycle timer refresh: every 1 minute (not a 1M trading profile) · market candle cache: 5 minutes")
+_last_check_label = st.session_state.get("_afg_market_check_label")
+if _last_check_label:
+    st.sidebar.caption(f"Last market check (Kabul): {_last_check_label}")
+
+# ----------------------- header -----------------------------
+
+st.markdown("<div style='font-size:30px;font-weight:900;color:#eee2ff'>🟡 AFG GOLD</div>", unsafe_allow_html=True)
+st.markdown("<div class='small-muted'>CANDLE RANGE THEORY (CRT) · XAU/USD + BTC/USD</div>", unsafe_allow_html=True)
+st.write("")
+session_statuses = market_session_statuses(datetime.now(timezone.utc))
+
+session_cards = []
+for name, active in session_statuses.items():
+    if active:
+        border = "#d6a944"
+        color = "#e2b84e"
+        background = "#211b0b"
+        status = "ACTIVE NOW"
+    else:
+        border = "#30283b"
+        color = "#8d7da8"
+        background = "#100b1b"
+        status = "INACTIVE"
+
+    session_cards.append(
+        f"<div style='border:1px solid {border};background:{background};"
+        f"border-radius:12px;padding:12px 10px;text-align:center;'>"
+        f"<div style='font-weight:800;color:{color};font-size:13px'>{html.escape(name)}</div>"
+        f"<div style='font-size:10px;letter-spacing:1px;color:{color};margin-top:5px'>{status}</div>"
+        f"</div>"
+    )
+
+st.markdown(
+    "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));"
+    "gap:8px;margin:10px 0 18px 0'>" + "".join(session_cards) + "</div>",
+    unsafe_allow_html=True,
+)
 if not api_key:
-    st.error("Twelve Data API key was not found. Add TWELVE_DATA_API_KEY in this app's Streamlit Secrets.")
-    st.info("This is a separate test app. Adding a secret here does not change the AFG GOLD app.")
+    st.info("Enter your Twelve Data API Key in the left settings panel to load live market candles and calculate a signal.")
+    st.warning("The signal card below will populate only after real market data is received. No sample price or fabricated signal is used.")
     st.stop()
 
-intervals = [
-    ("D1", "1day", 180),
-    ("H4", "4h", 240),
-    ("H1", "1h", 300),
-    ("M15", "15min", 300),
-]
 try:
-    with st.spinner(f"Loading real {symbol} candles from Twelve Data..."):
-        frames = [fetch_candles(symbol, interval, size, api_key) for _, interval, size in intervals]
-    result = analyze(frames, sweep_lookback, min_score)
+    with st.spinner("Loading XAU/USD candles and checking CRT range conditions..."):
+        profile_timeframes = {
+            "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
+            "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
+            "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
+        }
+        entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label = profile_timeframes[profile]
+        entry_data = get_candles(api_key, entry_tf, 500)
+        trend_data = get_candles(api_key, trend_tf, 300)
+        confirm_data = get_candles(api_key, confirm_tf, 300)
+        # Keep the most recent successful real candles in this browser session.
+        # If Twelve Data throttles a later rerun, the app can still render the
+        # last verified market analysis and recover its immutable Supabase signal.
+        st.session_state["_afg_last_good_candles"] = {
+            "profile": profile,
+            "entry": entry_data,
+            "trend": trend_data,
+            "confirm": confirm_data,
+            "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label),
+        }
+        signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
+                              use_session, entry_label, trend_label, confirm_label, profile)
+        if signal["side"] in ("BUY", "SELL"):
+            live_quote, live_quote_time = get_live_quote(api_key, "XAU/USD")
+            signal = apply_live_quote_to_signal(signal, live_quote, live_quote_time, entry_data)
+        m15 = entry_data  # Retains the original chart slot, now showing the selected entry timeframe.
 except Exception as exc:
-    st.error(f"Market data / analysis error: {exc}")
-    st.warning("Check the Twelve Data plan limits, symbol availability, and API key in this separate app.")
-    st.stop()
+    last_good = st.session_state.get("_afg_last_good_candles")
+    if last_good and last_good.get("profile") == profile:
+        entry_data = last_good["entry"]
+        trend_data = last_good["trend"]
+        confirm_data = last_good["confirm"]
+        _, _, _, entry_label, trend_label, confirm_label = last_good["timeframes"]
+        m15 = entry_data
+        signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
+                              use_session, entry_label, trend_label, confirm_label, profile)
+        signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
+        st.warning(f"Twelve Data temporarily unavailable: {html.escape(str(exc))}")
+        st.caption("Showing the last successfully received real market candles. The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
+        st.session_state["_afg_data_is_fallback"] = True
+    else:
+        st.error(f"Market data error: {html.escape(str(exc))}")
+        st.caption("No previously verified candles are available in this session. Wait for Twelve Data limits to reset; no fabricated signal will be shown.")
+        st.stop()
+    # A fallback candle set is display-only. It cannot create a fresh MARKET signal.
+    signal["side"] = "WAIT"
+    signal["score"] = 0
+    signal["reason"] = "LIVE QUOTE UNAVAILABLE — NEW SIGNAL BLOCKED; SHOWING LAST VERIFIED DATA"
+else:
+    st.session_state["_afg_data_is_fallback"] = False
 
-now_kabul = datetime.now(timezone.utc).astimezone(KABUL)
-st.caption(f"Market: {symbol} · Analysis time (Kabul): {now_kabul:%Y-%m-%d %H:%M:%S}")
+# Evaluate the market on each scheduled refresh. A published signal snapshot is
+# preserved until its own expiry; when no active snapshot exists, a fresh setup
+# may be published immediately (without waiting another full validity interval).
+_now_for_decision = datetime.now(timezone.utc)
+_last_decision = st.session_state.get("_afg_last_decision_review")
+_decision_due = True
 
-c1, c2, c3, c4 = st.columns(4)
-for col, (tf, _, _) in zip([c1, c2, c3, c4], intervals):
-    col.metric(tf + " TREND", result["trends"][tf])
+# Use the market-open state already calculated from the latest real candles.
+# This value is checked before active-signal lifecycle recovery below.
+market_is_open_now = bool(signal.get("market_open", False))
+
+# Recover and review the newest persisted signal before considering publication.
+# Market closure alone never changes an existing signal snapshot or lifecycle state.
+recovered_snapshot = None
+if supabase_ready():
+    try:
+        active_row = supabase_load_latest_active_signal(profile)
+        if active_row:
+            now_utc = datetime.now(timezone.utc)
+            managed_row, lifecycle_state = manage_active_signal(active_row, entry_data, now_utc)
+            if managed_row is None:
+                _decision_due = True
+                st.session_state["_afg_last_decision_review"] = now_utc
+                st.session_state.pop("signal_signature", None)
+                recovered_snapshot = None
+            elif not market_is_open_now and not managed_row.get("trade_opened_at"):
+                # Pending gold LIMIT orders are not activated while the gold market is closed.
+                recovered_snapshot = managed_row
+            else:
+                recovered_snapshot = managed_row
+    except Exception as lifecycle_exc:
+        st.session_state["lifecycle_error"] = str(lifecycle_exc)
+        st.error(f"Lifecycle diagnostic: {lifecycle_exc}")
+        # Fail closed: do not publish a second signal if lifecycle state cannot be checked.
+        signal["side"] = "WAIT"
+        signal["reason"] = "SIGNAL BLOCKED — ACTIVE SIGNAL STATE COULD NOT BE VERIFIED"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["checks"] = {}
+if not recovered_snapshot and not _decision_due and signal["side"] in ("BUY", "SELL"):
+    signal["side"] = "WAIT"
+    signal["reason"] = f"MARKET CHECK ONLY — NEXT {valid_minutes}-MINUTE {profile.upper()} REVIEW"
+    signal["score"] = 0
+    signal["grade"] = "—"
+    signal["risk_label"] = "NO TRADE"
+    signal["checks"] = {}
+
+if recovered_snapshot:
+    restore_signal_snapshot(signal, recovered_snapshot)
+    try:
+        fixed_entry = supabase_get_entry_snapshot(recovered_snapshot["signal_key"])
+        if fixed_entry:
+            apply_entry_snapshot(signal, fixed_entry)
+        else:
+            raise RuntimeError("Fixed Limit snapshot is missing for this active signal.")
+    except Exception as entry_exc:
+        st.session_state["entry_snapshot_error"] = str(entry_exc)
+        signal["side"] = "WAIT"
+        signal["reason"] = "SIGNAL BLOCKED — FIXED ENTRY SNAPSHOT COULD NOT BE VERIFIED"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["checks"] = {}
+
+# Persist the validity timer for the same generated signal during reruns.
+signature = (signal["side"], signal["candle_time"].isoformat(), signal["price"], profile)
+if st.session_state.get("signal_signature") != signature:
+    st.session_state["signal_signature"] = signature
+    st.session_state["signal_outcome"] = None
+    persisted = None
+    if (not recovered_snapshot
+            and signal["side"] in ("BUY", "SELL") and signal.get("market_open", False)
+            and not st.session_state.get("_afg_data_is_fallback", False)):
+        try:
+            if not supabase_ready():
+                raise RuntimeError("Supabase is required; new signal publication is blocked.")
+            persisted = persist_market_snapshot(signal, profile, valid_minutes)
+            if not persisted:
+                raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
+        except Exception as db_exc:
+            st.session_state["supabase_error"] = str(db_exc)
+            signal["side"] = "WAIT"
+            signal["reason"] = "SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
+            signal["score"] = 0
+            signal["grade"] = "—"
+            signal["risk_label"] = "NO TRADE"
+            signal["checks"] = {}
+    if persisted:
+        signal["price"] = float(persisted["entry_price"])
+        signal["entry_low"] = float(persisted["zone_low"]) if persisted.get("zone_low") is not None else np.nan
+        signal["entry_high"] = float(persisted["zone_high"]) if persisted.get("zone_high") is not None else np.nan
+        signal["sl"] = float(persisted["stop_loss"])
+        signal["tps"] = [float(persisted["tp1"]), float(persisted["tp2"]), float(persisted["tp3"])]
+        st.session_state["signal_generated_at"] = pd.Timestamp(persisted["generated_at"]).to_pydatetime()
+        st.session_state["signal_expires_at"] = pd.Timestamp(persisted["expires_at"]).to_pydatetime()
+        st.session_state["active_signal_key"] = persisted["signal_key"]
+        st.session_state["signal_trade_opened_at"] = persisted.get("trade_opened_at")
+        if signal.get("limit_snapshot"):
+            apply_entry_snapshot(signal, signal["limit_snapshot"])
+    else:
+        st.session_state["signal_generated_at"] = datetime.now(timezone.utc)
+        st.session_state["signal_expires_at"] = st.session_state["signal_generated_at"] + timedelta(minutes=valid_minutes)
+        st.session_state["active_signal_key"] = make_signal_key(profile, signal["side"], signal["candle_time"]) if signal["side"] in ("BUY", "SELL") else None
+    if recovered_snapshot:
+        st.session_state["active_signal_key"] = recovered_snapshot["signal_key"]
+        st.session_state["signal_trade_opened_at"] = recovered_snapshot.get("trade_opened_at")
+        st.session_state["signal_generated_at"] = pd.Timestamp(recovered_snapshot["generated_at"]).to_pydatetime()
+        st.session_state["signal_expires_at"] = pd.Timestamp(recovered_snapshot["expires_at"]).to_pydatetime()
+    # Send one alert for each persisted signal; telegram_outbox unique key prevents duplicates.
+    if not CRT_TELEGRAM_ENABLED:
+        st.session_state["telegram_market_status"] = (False, "TEST BRANCH — Telegram sending is intentionally disabled.")
+        st.session_state["telegram_limit_status"] = (False, "TEST BRANCH — no Telegram message is sent.")
+    elif signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
+        signal["profile"] = profile
+        signal["valid_minutes"] = valid_minutes
+        selected_type = signal.get("entry_type", "MARKET")
+        selected_entry = float(signal.get("entry_price", signal["price"]))
+        selected_sl = float(signal["sl"])
+        selected_tps = signal["tps"]
+        if selected_type == "LIMIT":
+            entry_note = (f"LIMIT ZONE: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}\n"
+                          "Wait for price to enter this zone; no market order is implied.")
+        else:
+            # Normalize quote time: Twelve Data / Supabase may provide a string,
+            # pandas Timestamp, naive datetime, or timezone-aware datetime.
+            _quote_time = signal.get("live_quote_time")
+            try:
+                _quote_time = (
+                    pd.Timestamp(_quote_time).to_pydatetime()
+                    if _quote_time is not None
+                    else datetime.now(timezone.utc)
+                )
+                if _quote_time.tzinfo is None:
+                    _quote_time = _quote_time.replace(tzinfo=timezone.utc)
+            except Exception:
+                _quote_time = datetime.now(timezone.utc)
+            _quote_time_kabul = _quote_time.astimezone(ZoneInfo("Asia/Kabul"))
+            entry_note = (
+                f"Live MARKET quote from Twelve Data: {fmt(selected_entry)}. "
+                f"Quote received at {_quote_time_kabul.strftime('%Y-%m-%d %H:%M:%S')} Kabul time."
+            )
+        message = telegram_signal_message(signal, selected_type, selected_entry,
+                                           selected_sl, selected_tps, entry_note)
+        signal_key = st.session_state.get("active_signal_key")
+        ok, message_result = telegram_outbox_send(signal_key, message) if signal_key else (False, "Missing persisted signal key.")
+        st.session_state["telegram_market_status"] = (ok, message_result)
+        st.session_state["telegram_limit_status"] = (False, "Only one entry type is published; no second alert.")
+    else:
+        st.session_state["telegram_market_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
+        st.session_state["telegram_limit_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
+
+generated = st.session_state["signal_generated_at"]
+expires = st.session_state.get("signal_expires_at", generated + timedelta(minutes=valid_minutes))
+remaining = max(0, int((expires - datetime.now(timezone.utc)).total_seconds()))
+# The app has no broker connection, so it must not label a signal as an open trade.
+_active_trade_open = False
+_countdown_display = f"{remaining//60:02d}:{remaining%60:02d}"
+_validity_caption = f"{valid_minutes}-MINUTE SIGNAL VALIDITY"
+if remaining == 0 and signal["side"] != "WAIT" and not _active_trade_open:
+    signal["reason"] = "VALIDITY REVIEW DUE — CHECK STRUCTURE BEFORE ANY EXTENSION"
+
+side = signal["side"]
+is_buy = side == "BUY"
+accent = "#22d879" if is_buy else "#ff596d" if side == "SELL" else "#d6a944"
+bg = "#041b0d" if is_buy else "#250911" if side == "SELL" else "#211b0b"
+symbol = "🟢" if is_buy else "🔴" if side == "SELL" else "🟡"
+rr_display = signal["rr"] if side != "WAIT" else "—"
+local_generated = generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
+
+# ----------------------- main signal card -------------------
+
+st.markdown(f"""
+<div style="border:3px solid {accent};border-radius:22px;overflow:hidden;
+background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
+  <div style="background:{bg};padding:24px 16px;text-align:center;border-bottom:1px solid #30243b">
+    <div style="font-family:Georgia,serif;font-size:52px;font-weight:900;letter-spacing:5px;color:{accent}">{side}</div>
+    <div style="color:#a995c6;letter-spacing:3px;font-family:monospace;margin-top:3px">
+      XAUUSD&nbsp; · &nbsp;{signal['session']}&nbsp; · &nbsp;SIGNAL #{signal.get('signal_number') if signal.get('signal_number') is not None else '—'}&nbsp; · &nbsp;R:R {rr_display}
+    </div>
+    <div style="display:inline-block;margin-top:16px;padding:10px 20px;border:1px solid {accent}88;
+      border-radius:30px;background:#07150e;color:{accent};font-family:monospace;font-weight:bold">
+      {symbol} {signal['grade']} — SCORE: {signal['score']}/100 — {signal['risk_label']}
+    </div>
+    <div style="margin-top:14px;color:#bba7d7;font-family:monospace;letter-spacing:1px">
+      📊 TRENDING &nbsp; ⏱ {signal['reason']}
+    </div>
+    <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
+      background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'BROKER TRADE STATUS UNVERIFIED' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else f'SIGNAL VALID FOR {valid_minutes} MINUTES'}
+    </div>
+  </div>
+  <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
+    <div><div style="font-size:28px;color:{accent};font-family:monospace">{_countdown_display}</div>
+      <div class="small-muted">{_validity_caption}</div></div>
+    <div style="text-align:right"><div class="small-muted">GENERATED</div>
+      <div style="font-size:24px;color:#c6a9ec;font-family:monospace">{local_generated}</div>
+      <div class="small-muted">{'BROKER STATUS NOT CONNECTED' if _active_trade_open else f'ENDS AFTER {valid_minutes} MINUTES'}</div></div>
+  </div>
+  <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
+    <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
+    <div style="font-size:23px;color:#c9b1ee;font-family:monospace;margin-top:8px">{(fmt(signal['entry_low']) + ' — ' + fmt(signal['entry_high'])) if signal.get('entry_type') == 'LIMIT' else fmt(signal['price'])}</div>
+    <div class="small-muted" style="margin-top:5px">{'LIMIT ENTRY ZONE · midpoint ' + fmt(signal['price']) if signal.get('entry_type') == 'LIMIT' else "Twelve Data live quote captured at publication"}</div>
+  </div>
+  <div style="padding:18px;text-align:center;background:#120914;border-bottom:1px solid #30243b">
+    <div class="small-muted">STOP LOSS</div>
+    <div style="font-size:24px;color:#ff6677;font-family:monospace;margin-top:8px">{fmt(signal['sl'])}</div>
+  </div>
+  <div style="padding:18px 14px;background:#0b0713">
+    <div class="small-muted" style="text-align:center;margin-bottom:15px">🎯 3-TARGET PROFIT SYSTEM</div>
+""", unsafe_allow_html=True)
+
+tp_alloc = [50, 30, 20]
+_display_entry = float(signal.get("entry_price", signal.get("price", np.nan)))
+_display_rrs = calculate_target_rrs(_display_entry, signal["sl"], signal["tps"])
+for i, (tp, alloc, rr) in enumerate(zip(signal["tps"], tp_alloc, _display_rrs), start=1):
+    if side == "WAIT":
+        hit_label, tp_value = "HIT-RATE: NOT YET MEASURED", "—"
+    else:
+        tp_value = fmt(tp)
+        hit_label = "HISTORICAL HIT-RATE: NOT ENOUGH DATA"
+    st.markdown(f"""
+    <div style="background:#10101a;border:1px solid #26313b;border-left:4px solid #26d987;
+      border-radius:14px;padding:13px 15px;margin:10px 0">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+        <span style="color:#67e6a5;font-family:monospace;font-weight:bold">TP{i} &nbsp; <span style="border:1px solid #299c68;border-radius:20px;padding:3px 8px">{alloc}%</span></span>
+        <span style="color:#ad9acb;font-family:monospace">R:R {format_rr(rr)}</span>
+        <span style="color:#65e6a4;font-family:monospace;font-size:19px">{tp_value}</span>
+      </div>
+      <div style="height:5px;background:#24172f;border-radius:8px;margin-top:13px"></div>
+      <div style="text-align:right;color:#8e83a4;font-size:10px;margin-top:5px">{hit_label}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+st.markdown(f"""
+  </div>
+  <div style="padding:17px;background:#100b1b;border-top:1px solid #30243b">
+    <div class="small-muted">INVALIDATION</div>
+    <div style="font-size:20px;color:#ff7787;font-family:monospace;margin-top:8px">{fmt(signal['invalidation'])}</div>
+  </div>
+</div>
+""", unsafe_allow_html=True)
+
+# Show only the entry type stored in the immutable signal snapshot.
+if side in ("BUY", "SELL"):
+    selected_type = signal.get("entry_type", "MARKET")
+    st.markdown("### SELECTED ENTRY")
+    st.metric(f"{selected_type} ENTRY", fmt(signal.get("entry_price", signal["price"])))
+    if selected_type == "LIMIT":
+        st.caption(f"Two-price LIMIT zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])} · Wait for price to enter the zone · Expires after {valid_minutes} minutes if untouched")
+    else:
+        st.caption("Entry price captured from the Twelve Data live quote at publication time")
+    st.caption("One entry plan only · No broker order is placed automatically")
+    if signal.get("entry_type") == "MARKET" and signal.get("live_quote_time"):
+        st.caption(f"Live quote: Twelve Data · received {signal['live_quote_time'].astimezone(ZoneInfo('Asia/Kabul')).strftime('%H:%M:%S')} Kabul time")
+    elif signal.get("entry_type") == "LIMIT":
+        st.caption("LIMIT price is derived from confirmed candle support/resistance; execution is not broker-confirmed.")
+
+render_directional_zones(signal, "XAU/USD")
+
+# ----------------------- manual NEWS SIGNAL -----------------------
+# Event time is supplied by the user in Kabul time. The news setup reuses
+# only the current live, rule-based market plan; it never invents a direction
+# or price and never sends a Telegram alert from the test branch.
+if news_event_enabled:
+    _kabul_tz = ZoneInfo("Asia/Kabul")
+    _news_event_dt = datetime.combine(news_event_date, news_event_time).replace(tzinfo=_kabul_tz)
+    _news_now = datetime.now(_kabul_tz)
+    _news_seconds = (_news_event_dt - _news_now).total_seconds()
+    _news_minutes = int(_news_seconds // 60)
+    st.markdown("---")
+    st.markdown("## 📰 NEWS SIGNAL — XAU/USD")
+    st.caption(f"{news_event_name.strip() or 'High-impact economic news'} · Event time: {_news_event_dt.strftime('%Y-%m-%d %H:%M')} Kabul")
+    if _news_seconds > 60 * 60:
+        st.info(f"PRE-NEWS WATCH · {_news_minutes} minutes until the event. No news trade is issued yet.")
+    elif _news_seconds > 30 * 60:
+        st.warning(f"NEWS RISK RISING · {_news_minutes} minutes remaining. Monitor volatility; do not treat this as an entry signal.")
+    elif _news_seconds > 10 * 60:
+        st.warning(f"HIGH-RISK PREPARATION · {_news_minutes} minutes remaining. Wait for a valid market setup.")
+    elif _news_seconds > 0:
+        if signal.get("side") in ("BUY", "SELL") and int(signal.get("score", 0)) >= int(news_min_score) and signal.get("market_open", False):
+            _news_side = signal["side"]
+            _news_color = "success" if _news_side == "BUY" else "error"
+            st.markdown(f"### NEWS {_news_side} · SCORE {signal['score']}/100")
+            st.caption(f"{max(0, _news_minutes)} minutes to news · Existing live strategy confirmation; not a prediction of the news outcome.")
+            if signal.get("entry_type") == "LIMIT":
+                st.metric("NEWS LIMIT ENTRY ZONE", f"{fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}")
+                st.caption(f"Midpoint: {fmt(signal.get('entry_price', signal['price']))}")
+            else:
+                st.metric("NEWS MARKET ENTRY", fmt(signal.get("entry_price", signal["price"])))
+            n1, n2, n3, n4 = st.columns(4)
+            n1.metric("STOP LOSS", fmt(signal["sl"]))
+            n2.metric("TP1", fmt(signal["tps"][0]))
+            n3.metric("TP2", fmt(signal["tps"][1]))
+            n4.metric("TP3", fmt(signal["tps"][2]))
+            st.warning("NEWS RISK: spread and slippage can increase sharply. This is a test-branch display only; no separate database publication or Telegram alert is created.")
+        else:
+            st.error(f"NO TRADE — NEWS setup did not meet the required score ({news_min_score}/100), market, or direction conditions.")
+        st.caption(f"News event in approximately {max(0, _news_minutes)} minutes.")
+    elif _news_seconds >= -15 * 60:
+        st.error("NEWS RELEASE / POST-NEWS VOLATILITY · Wait for a completed candle and a fresh market confirmation. No automatic chase entry.")
+    else:
+        st.caption("The selected news event has passed. Change the date/time for the next event.")
+else:
+    st.caption("NEWS SIGNAL is disabled. Enable it in the sidebar and enter the event time in Kabul time.")
+
+if supabase_ready():
+    st.sidebar.success("Supabase credentials loaded")
+else:
+    st.sidebar.warning("CRT database is not connected. Add CRT_SUPABASE_URL, CRT_SUPABASE_KEY and CRT_SUPABASE_SERVICE_ROLE_KEY for an independent CRT database. Do not use the Rule-Based app database.")
+if st.session_state.get("supabase_error"):
+    st.warning("Supabase persistence error: " + html.escape(st.session_state["supabase_error"]))
+if not signal.get("market_open", False):
+    st.warning("GOLD MARKET CLOSED — new BUY/SELL signals and Telegram alerts are blocked. " + signal.get("market_state", ""))
+
+with st.expander("Telegram notification status"):
+    result = st.session_state.get("telegram_market_status")
+    if result:
+        st.write(f"Single signal alert: {'SENT' if result[0] else 'NOT SENT'} — {result[1]}")
+    if not CRT_TELEGRAM_ENABLED:
+        st.warning("Add CRT_TELEGRAM_BOT_TOKEN and CRT_TELEGRAM_CHAT_ID in Streamlit Cloud → Settings → Secrets to enable CRT Telegram alerts.")
+
+# Marking WIN/LOSS confirms the user has manually closed the position; close the active lifecycle too.
+active_signal_key = st.session_state.get("active_signal_key")
+recorded_outcome = None
+outcome_table_ready = False
+if supabase_ready() and active_signal_key:
+    try:
+        recorded_outcome = supabase_get_outcome(active_signal_key)
+        outcome_table_ready = True
+    except Exception as outcome_exc:
+        st.session_state["outcome_storage_error"] = str(outcome_exc)
+
+st.markdown("### TRADE RESULT")
+c1, c2 = st.columns(2)
+with c1:
+    if st.button("✓  MARK WIN", type="primary", disabled=(side == "WAIT" or not active_signal_key or not outcome_table_ready or bool(recorded_outcome))):
+        try:
+            _closed_at = datetime.now(timezone.utc).isoformat()
+            supabase_update_signal(active_signal_key, {
+                "status": "INVALIDATED", "closed_at": _closed_at,
+                "last_review_at": _closed_at,
+                "last_review_reason": "POSITION MANUALLY CLOSED BY USER — WIN RECORDED; READY FOR A NEW SETUP",
+            })
+            saved = supabase_record_outcome(active_signal_key, "WIN")
+            st.session_state["signal_outcome"] = saved["outcome"]
+            st.session_state.pop("outcome_storage_error", None)
+            st.rerun()
+        except Exception as outcome_exc:
+            st.session_state["outcome_storage_error"] = str(outcome_exc)
+with c2:
+    if st.button("✕  MARK LOSS", type="secondary", disabled=(side == "WAIT" or not active_signal_key or not outcome_table_ready or bool(recorded_outcome))):
+        try:
+            _closed_at = datetime.now(timezone.utc).isoformat()
+            supabase_update_signal(active_signal_key, {
+                "status": "INVALIDATED", "closed_at": _closed_at,
+                "last_review_at": _closed_at,
+                "last_review_reason": "POSITION MANUALLY CLOSED BY USER — LOSS RECORDED; READY FOR A NEW SETUP",
+            })
+            saved = supabase_record_outcome(active_signal_key, "LOSS")
+            st.session_state["signal_outcome"] = saved["outcome"]
+            st.session_state.pop("outcome_storage_error", None)
+            st.rerun()
+        except Exception as outcome_exc:
+            st.session_state["outcome_storage_error"] = str(outcome_exc)
+
+if recorded_outcome:
+    st.info(f"This signal's user-recorded result is {recorded_outcome['outcome']} (saved permanently).")
+elif not outcome_table_ready:
+    st.warning("Permanent trade-result storage is not available. Apply the supplied signal_outcomes SQL migration in Supabase before recording WIN/LOSS.")
+if st.session_state.get("outcome_storage_error"):
+    st.error("Trade-result storage error: " + html.escape(st.session_state["outcome_storage_error"]))
+
+# ----------------------- analysis / audit --------------------
+
+st.markdown("### MARKET FILTERS")
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("XAU/USD", fmt(signal["price"]))
+m2.metric(f"{signal['entry_label']} ADX", f"{signal['adx']:.1f}")
+m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
+m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
+t1, t2 = st.columns(2)
+t1.metric(f"{signal['trend_label']} CANDLE", signal["trend_1h"])
+t2.metric(f"{signal['confirm_label']} CANDLE", signal["trend_4h"])
+
+with st.expander("Show CRT signal confirmation checklist"):
+    if signal["checks"]:
+        for name, passed in signal["checks"].items():
+            st.write(("✅ " if passed else "❌ ") + name)
+    else:
+        st.write("No trade: the CRT sweep, reclaim, candle-quality or higher-timeframe confirmation is missing.")
+    st.caption("CRT-only logic: a completed candle must sweep the previous completed candle high or low, close back inside that range, form a directional rejection candle, and receive higher-timeframe candle confirmation. The score measures setup strength, not win probability.")
+
+with st.expander("Recent XAU/USD candles"):
+    st.line_chart(m15.tail(120)["close"], height=220)
+
+st.markdown("### REAL USER-RECORDED RESULTS")
+if supabase_ready():
+    try:
+        outcome_rows = supabase_load_outcomes(100)
+        if outcome_rows:
+            wins = sum(row["outcome"] == "WIN" for row in outcome_rows)
+            losses = sum(row["outcome"] == "LOSS" for row in outcome_rows)
+            total = wins + losses
+            hit_rate = wins / total * 100 if total else 0
+            q1, q2, q3 = st.columns(3)
+            q1.metric("RECORDED TRADES", total)
+            q2.metric("WINS / LOSSES", f"{wins} / {losses}")
+            q3.metric("RECORDED WIN RATE", f"{hit_rate:.1f}%")
+            st.dataframe(pd.DataFrame(outcome_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No trade outcomes have been recorded yet. Hit-rate will appear only after you mark actual results.")
+    except Exception as outcome_exc:
+        st.caption("Outcome history is unavailable until the signal_outcomes migration is applied: " + html.escape(str(outcome_exc)))
+else:
+    st.caption("Connect Supabase to store and review confirmed trade outcomes across dashboard refreshes.")
+
+
+# ----------------------- independent BTC/USD panel --------------------
 
 st.markdown("---")
-if result["valid"]:
-    st.success(f"EXPERIMENTAL {result['direction']} SETUP · SCORE {result['score']}/100")
-else:
-    st.warning(f"NO VALID SHADOW SETUP · {symbol} · WAIT FOR CONFIRMATION")
-    if result["direction"]:
-        st.caption(f"Potential direction: {result['direction']} · Setup score: {result['score']}/100")
+st.markdown("## ₿ BTC/USD — INDEPENDENT MARKET")
+st.caption("Separate BTC/USD candles, signal key, Supabase snapshot and lifecycle. Bitcoin trades 24/7; Gold market closure does not block BTC.")
 
-if result["direction"] is None:
-    for reason in result["reasons"]:
-        st.write("• " + reason)
-    st.info(result["watch"])
-else:
-    a, b, c = st.columns(3)
-    a.metric("M15 last close", f"{result['price']:,.5f}")
-    b.metric("M15 RSI", f"{result['rsi']:.1f}")
-    c.metric("M15 ATR", f"{result['atr']:.5f}")
-    st.markdown('<div class="shadow-card">', unsafe_allow_html=True)
-    st.markdown("**WHY / RULE CHECKLIST**")
-    for reason in result["reasons"]:
-        st.write("• " + reason)
-    st.markdown(f"**WATCH:** {result['watch']}")
-    st.markdown('</div>', unsafe_allow_html=True)
-    st.write(f"**50% range:** Low {result['range_low']:,.5f} · Mid {result['midpoint']:,.5f} · High {result['range_high']:,.5f}")
-    st.write(f"**Current location:** {result['pd_label']}")
-    st.write(f"**Recent matching FVG:** {result['fvg_text']}")
-    if result["sweep_time"] is not None:
-        sweep_kabul = result["sweep_time"].to_pydatetime().astimezone(KABUL)
-        st.write(f"**Liquidity sweep:** {sweep_kabul:%Y-%m-%d %H:%M} Kabul · level {result['sweep_level']:,.5f}")
+_btc_profile_timeframes = {
+    "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
+    "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
+    "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
+}
+_btc_entry_tf, _btc_trend_tf, _btc_confirm_tf, _btc_entry_label, _btc_trend_label, _btc_confirm_label = _btc_profile_timeframes[profile]
 
-st.markdown("---")
-st.subheader("Recent M15 candles")
-chart_df = result["m15"].tail(80).set_index("datetime")
-st.line_chart(chart_df[["close", "ema20", "ema50"]], height=300)
+try:
+    with st.spinner("Loading independent BTC/USD candles..."):
+        _btc_entry_data = get_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
+        _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
+        _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
+        btc_signal = build_signal(
+            _btc_entry_data, _btc_trend_data, _btc_confirm_data,
+            min_adx, min_score, use_session,
+            _btc_entry_label, _btc_trend_label, _btc_confirm_label,
+            profile, asset="BTC/USD"
+        )
+except Exception as btc_data_exc:
+    st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
+    st.caption("Gold remains independent. Check whether your Twelve Data plan supports BTC/USD.")
+    btc_signal = None
 
-with st.expander("How this test strategy works / limitations"):
-    st.markdown("""
-    - **Daily bias:** D1 must be clearly bullish or bearish.
-    - **H4 filter:** H4 may align or be MIXED; an opposite H4 trend blocks a setup. If H4 is MIXED, H1 and M15 must both confirm D1.
-    - **H1 + M15 confirmation:** both must agree with the D1 direction.
-    - **Liquidity sweep:** a recent M15 candle must pierce the prior 20-candle high/low and close back inside.
-    - **BOS:** the latest M15 candle must close beyond the preceding five-candle range.
-    - **No forced signals:** the liquidity sweep, BOS, and premium/discount checks remain mandatory.
-    - **Premium/Discount:** buys are allowed only in the lower half of the recent 50-candle range; sells only in the upper half.
-    - **FVG:** a three-candle imbalance is scored as supporting context, not treated as proof of an institutional order.
-    - The score is a rule checklist score, **not** win probability or expected return.
-    - The visible screenshots mention proprietary labels such as SBK and SG. Their exact definitions are unknown, so this test does not pretend to reproduce them.
-    - This app is for research and paper testing only. Candle-based sweep detection does not prove actual broker fills or institutional activity.
-    """)
+if btc_signal is not None:
+    _btc_now = datetime.now(timezone.utc)
+    _btc_last_decision = st.session_state.get("_afg_btc_last_decision_review")
+    _btc_decision_due = True
+    st.session_state["_afg_btc_last_decision_review"] = _btc_now
 
-st.caption("SHADOW TRADING TEST · Independent app · No orders are placed · Not financial advice")
+    _btc_recovered = None
+    if supabase_ready():
+        try:
+            _btc_active_row = supabase_load_latest_active_signal(profile, asset="BTC/USD")
+            if _btc_active_row:
+                _btc_managed, _btc_lifecycle_state = manage_active_signal(_btc_active_row, _btc_entry_data, _btc_now)
+                if _btc_managed is None:
+                    _btc_decision_due = True
+                    st.session_state["_afg_btc_last_decision_review"] = _btc_now
+                    st.session_state.pop("_afg_btc_signal_signature", None)
+                    _btc_recovered = None
+                else:
+                    _btc_recovered = _btc_managed
+        except Exception as _btc_lifecycle_exc:
+            st.error("BTC lifecycle check failed; new BTC publication is blocked: " + html.escape(str(_btc_lifecycle_exc)))
+            btc_signal["side"] = "WAIT"
+            btc_signal["reason"] = "BTC SIGNAL BLOCKED — ACTIVE STATE COULD NOT BE VERIFIED"
+            btc_signal["score"] = 0
+            btc_signal["grade"] = "—"
+            btc_signal["risk_label"] = "NO TRADE"
+            btc_signal["checks"] = {}
+
+    if not _btc_recovered and not _btc_decision_due and btc_signal["side"] in ("BUY", "SELL"):
+        btc_signal["side"] = "WAIT"
+        btc_signal["reason"] = f"BTC MARKET CHECK ONLY — NEXT {valid_minutes}-MINUTE {profile.upper()} REVIEW"
+        btc_signal["score"] = 0
+        btc_signal["grade"] = "—"
+        btc_signal["risk_label"] = "NO TRADE"
+        btc_signal["checks"] = {}
+
+    if _btc_recovered:
+        restore_signal_snapshot(btc_signal, _btc_recovered)
+        try:
+            _btc_fixed_entry = supabase_get_entry_snapshot(_btc_recovered["signal_key"])
+            if not _btc_fixed_entry:
+                raise RuntimeError("BTC fixed entry snapshot is missing.")
+            apply_entry_snapshot(btc_signal, _btc_fixed_entry)
+        except Exception as _btc_entry_exc:
+            st.error("BTC entry snapshot could not be verified: " + html.escape(str(_btc_entry_exc)))
+            btc_signal["side"] = "WAIT"
+            btc_signal["reason"] = "BTC SIGNAL BLOCKED — ENTRY SNAPSHOT NOT VERIFIED"
+            btc_signal["score"] = 0
+            btc_signal["grade"] = "—"
+            btc_signal["risk_label"] = "NO TRADE"
+            btc_signal["checks"] = {}
+
+    _btc_signature = (btc_signal["side"], btc_signal["candle_time"].isoformat(), btc_signal["price"], profile, "BTC/USD")
+    if st.session_state.get("_afg_btc_signal_signature") != _btc_signature:
+        st.session_state["_afg_btc_signal_signature"] = _btc_signature
+        _btc_persisted = None
+        if not _btc_recovered and btc_signal["side"] in ("BUY", "SELL"):
+            try:
+                if not supabase_ready():
+                    raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
+                _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
+                if not _btc_persisted:
+                    raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
+            except Exception as _btc_db_exc:
+                st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
+                btc_signal["side"] = "WAIT"
+                btc_signal["reason"] = "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
+                btc_signal["score"] = 0
+                btc_signal["grade"] = "—"
+                btc_signal["risk_label"] = "NO TRADE"
+                btc_signal["checks"] = {}
+        if _btc_persisted:
+            btc_signal["profile"] = profile
+            btc_signal["valid_minutes"] = valid_minutes
+            st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_persisted["generated_at"]).to_pydatetime()
+            st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_persisted["expires_at"]).to_pydatetime()
+            st.session_state["_afg_btc_active_signal_key"] = _btc_persisted["signal_key"]
+            st.session_state["_afg_btc_trade_opened_at"] = _btc_persisted.get("trade_opened_at")
+        elif _btc_recovered:
+            st.session_state["_afg_btc_active_signal_key"] = _btc_recovered["signal_key"]
+            st.session_state["_afg_btc_trade_opened_at"] = _btc_recovered.get("trade_opened_at")
+            st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_recovered["generated_at"]).to_pydatetime()
+            st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_recovered["expires_at"]).to_pydatetime()
+        else:
+            st.session_state["_afg_btc_signal_generated_at"] = datetime.now(timezone.utc)
+            st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=valid_minutes)
+            st.session_state["_afg_btc_active_signal_key"] = None
+
+        _btc_key = st.session_state.get("_afg_btc_active_signal_key")
+        if CRT_TELEGRAM_ENABLED and btc_signal["side"] in ("BUY", "SELL") and _btc_key:
+            btc_signal["profile"] = profile
+            btc_signal["valid_minutes"] = valid_minutes
+            _btc_type = btc_signal.get("entry_type", "MARKET")
+            _btc_entry = float(btc_signal.get("entry_price", btc_signal["price"]))
+            _btc_note = (f"LIMIT ZONE: {fmt(btc_signal['entry_low'])} — {fmt(btc_signal['entry_high'])}" if _btc_type == "LIMIT"
+                         else f"Live MARKET quote: {fmt(_btc_entry)}")
+            _btc_message = telegram_signal_message(btc_signal, _btc_type, _btc_entry,
+                                                    float(btc_signal["sl"]), btc_signal["tps"], _btc_note)
+            _btc_message = _btc_message.replace("XAU/USD", "BTC/USD").replace("AFG GOLD", "AFG GOLD / BTC")
+            _btc_ok, _btc_msg_result = telegram_outbox_send(_btc_key, _btc_message)
+            st.session_state["_afg_btc_telegram_status"] = (_btc_ok, _btc_msg_result)
+        elif btc_signal["side"] not in ("BUY", "SELL"):
+            st.session_state["_afg_btc_telegram_status"] = (False, "No new BTC BUY/SELL signal; no Telegram alert sent.")
+
+    _btc_generated = st.session_state.get("_afg_btc_signal_generated_at", datetime.now(timezone.utc))
+    _btc_expires = st.session_state.get("_afg_btc_signal_expires_at", _btc_generated + timedelta(minutes=valid_minutes))
+    _btc_remaining = max(0, int((_btc_expires - datetime.now(timezone.utc)).total_seconds()))
+    _btc_trade_open = bool((_btc_recovered and _btc_recovered.get("trade_opened_at"))
+                           or st.session_state.get("_afg_btc_trade_opened_at"))
+    _btc_generated_local = _btc_generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
+    _btc_side = btc_signal["side"]
+    _btc_accent = "#22d879" if _btc_side == "BUY" else "#ff596d" if _btc_side == "SELL" else "#d6a944"
+    _btc_bg = "#041b0d" if _btc_side == "BUY" else "#250911" if _btc_side == "SELL" else "#211b0b"
+    _btc_symbol = "🟢" if _btc_side == "BUY" else "🔴" if _btc_side == "SELL" else "🟡"
+    _btc_cols = st.columns(2)
+    with _btc_cols[0]:
+        st.markdown(
+            f"""<div style="border:2px solid {_btc_accent};border-radius:18px;background:#0b0713;overflow:hidden;padding:18px;text-align:center">
+            <div style="background:{_btc_bg};padding:14px;border-radius:12px">
+            <div style="font-size:42px;font-weight:900;color:{_btc_accent}">{_btc_side}</div>
+            <div style="color:#bba7d7;font-family:monospace">BTC/USD · {html.escape(btc_signal['session'])} · SIGNAL #{btc_signal.get('signal_number') if btc_signal.get('signal_number') is not None else '—'}</div>
+            <div style="color:{_btc_accent};margin-top:8px">{_btc_symbol} SCORE {btc_signal['score']}/100 · {btc_signal['grade']}</div>
+            </div>
+            <div style="padding:14px;color:#c9b1ee;font-family:monospace">ENTRY: {(fmt(btc_signal['entry_low']) + ' — ' + fmt(btc_signal['entry_high'])) if btc_signal.get('entry_type') == 'LIMIT' and pd.notna(btc_signal.get('entry_low')) and pd.notna(btc_signal.get('entry_high')) else fmt(btc_signal['price'])}<br>
+            <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
+            TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
+            GENERATED (KABUL): {_btc_generated_local}<br>
+            f'{valid_minutes}-MINUTE {profile.upper()} VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'</div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+        st.caption("BTC market: OPEN 24/7 · Signal lifecycle is stored separately from XAU/USD.")
+    with _btc_cols[1]:
+        _b1, _b2, _b3 = st.columns(3)
+        _b1.metric("BTC/USD LIVE", fmt(btc_signal["price"]))
+        _b2.metric(f"{_btc_entry_label} ADX", f"{btc_signal['adx']:.1f}")
+        _b3.metric(f"{_btc_entry_label} RSI", f"{btc_signal['rsi']:.1f}")
+        st.metric("BTC ATR", fmt(btc_signal["atr"]))
+        st.write("**Trend checks**")
+        st.write(f"{_btc_trend_label}: {btc_signal['trend_1h']} · {_btc_confirm_label}: {btc_signal['trend_4h']}")
+        st.write(btc_signal["reason"])
+    with st.expander("Recent BTC/USD candles"):
+        st.line_chart(_btc_entry_data.tail(120)["close"], height=220)
+    render_directional_zones(btc_signal, "BTC/USD")
+    with st.expander("BTC rule-by-rule checklist"):
+        if btc_signal["checks"]:
+            for _btc_rule, _btc_passed in btc_signal["checks"].items():
+                st.write(("✅ " if _btc_passed else "❌ ") + _btc_rule)
+        else:
+            st.write("No BTC trade: waiting for valid trend conditions.")
+    with st.expander("BTC Telegram status"):
+        _btc_tg_status = st.session_state.get("_afg_btc_telegram_status")
+        if _btc_tg_status:
+            st.write(f"BTC signal alert: {'SENT' if _btc_tg_status[0] else 'NOT SENT'} — {_btc_tg_status[1]}")
+        if not CRT_TELEGRAM_ENABLED:
+            st.warning("Add CRT_TELEGRAM_BOT_TOKEN and CRT_TELEGRAM_CHAT_ID in Streamlit Cloud → Settings → Secrets to enable CRT Telegram alerts.")
+
+
+st.caption("Educational decision-support tool. Backtest and forward-test before risking capital. Market data availability and API limits depend on your Twelve Data account.")
