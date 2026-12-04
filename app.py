@@ -284,14 +284,20 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
 
 def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
                  entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD"):
-    """CRT-only engine: sweep of the prior completed candle range, reclaim, and HTF confirmation."""
+    """CRT engine: completed-range expansion, directional displacement and multi-timeframe context.
+
+    Sweep and reclaim are deliberately not used. A directional setup is considered
+    when a completed entry candle closes beyond the recent four-candle range with
+    adequate candle quality. Higher-timeframe context contributes to score rather
+    than acting as an absolute veto.
+    """
     a, b, c = add_indicators(entry_df), add_indicators(trend_df), add_indicators(confirm_df)
-    if min(len(a), len(b), len(c)) < 5:
+    if min(len(a), len(b), len(c)) < 10:
         raise ValueError("Not enough historical candles for CRT calculations.")
 
-    # Only completed candles are used. The reference is the completed candle immediately
-    # before the sweep candle; the still-forming final candle is ignored.
-    x, ref = a.iloc[-2], a.iloc[-3]
+    # Ignore the still-forming latest candle on every timeframe.
+    x = a.iloc[-2]
+    ref_window = a.iloc[-6:-2]  # four completed candles immediately before x
     trend_bar, confirm_bar = b.iloc[-2], c.iloc[-2]
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
@@ -300,76 +306,89 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     atr_now = float(x.atr)
     if not np.isfinite(atr_now) or atr_now <= 0:
         raise ValueError("ATR could not be calculated from completed candles.")
-    ref_high, ref_low = float(ref.high), float(ref.low)
+    ref_high = float(pd.to_numeric(ref_window["high"], errors="coerce").max())
+    ref_low = float(pd.to_numeric(ref_window["low"], errors="coerce").min())
     ref_range = ref_high - ref_low
     if not np.isfinite(ref_range) or ref_range <= 0:
-        raise ValueError("CRT reference candle has an invalid range.")
+        raise ValueError("CRT reference range is invalid.")
 
     candle_range = max(float(x.high - x.low), 1e-12)
     body_ratio = abs(float(x.close - x.open)) / candle_range
-    close_location = (float(x.close - x.low) / candle_range)
-    # A real sweep must trade beyond the reference extreme and close back inside its range.
-    # A small ATR-scaled tolerance avoids counting tiny spread/noise penetrations.
-    sweep_buffer = max(0.02 * atr_now, 1e-9)
-    swept_low = float(x.low) < ref_low - sweep_buffer
-    swept_high = float(x.high) > ref_high + sweep_buffer
-    bullish_reclaim = bool(swept_low and ref_low < float(x.close) < ref_high and x.close > x.open)
-    bearish_reclaim = bool(swept_high and ref_low < float(x.close) < ref_high and x.close < x.open)
-    bullish_candle_quality = bool(close_location >= 0.60 and body_ratio >= 0.30)
-    bearish_candle_quality = bool(close_location <= 0.40 and body_ratio >= 0.30)
+    close_location = float(x.close - x.low) / candle_range
 
-    def directional_confirmation(bar, side):
+    # Range expansion: require the completed candle to close beyond the range.
+    # The small ATR buffer avoids counting marginal closes at the boundary.
+    breakout_buffer = max(0.02 * atr_now, 1e-9)
+    bullish_breakout = bool(float(x.close) > ref_high + breakout_buffer and float(x.close) > float(x.open))
+    bearish_breakout = bool(float(x.close) < ref_low - breakout_buffer and float(x.close) < float(x.open))
+
+    # Displacement quality: directional body and close positioned toward candle edge.
+    bullish_candle_quality = bool(close_location >= 0.52 and body_ratio >= 0.22)
+    bearish_candle_quality = bool(close_location <= 0.48 and body_ratio >= 0.22)
+
+    def candle_direction(bar, side):
         bar_range = max(float(bar.high - bar.low), 1e-12)
-        loc = (float(bar.close - bar.low) / bar_range)
+        loc = float(bar.close - bar.low) / bar_range
         if side == "BUY":
-            return bool(bar.close > bar.open and loc >= 0.50)
-        return bool(bar.close < bar.open and loc <= 0.50)
+            return bool(bar.close > bar.open and loc >= 0.45)
+        return bool(bar.close < bar.open and loc <= 0.55)
 
-    buy_trend_confirm = directional_confirmation(trend_bar, "BUY")
-    sell_trend_confirm = directional_confirmation(trend_bar, "SELL")
-    buy_htf_confirm = directional_confirmation(confirm_bar, "BUY")
-    sell_htf_confirm = directional_confirmation(confirm_bar, "SELL")
-    volatility_ok = bool(0.05 <= (atr_now / max(float(x.close), 1e-12) * 100) <= 3.5)
-    adx_ok = bool(float(x.adx) >= float(min_adx))
+    def htf_context(bar, side):
+        # Use trend structure as context, not candle colour alone.
+        close = float(bar.close)
+        e20 = float(bar.ema20)
+        e50 = float(bar.ema50)
+        if side == "BUY":
+            return bool((close > e20 and e20 >= e50) or candle_direction(bar, "BUY"))
+        return bool((close < e20 and e20 <= e50) or candle_direction(bar, "SELL"))
+
+    buy_trend_confirm = candle_direction(trend_bar, "BUY")
+    sell_trend_confirm = candle_direction(trend_bar, "SELL")
+    buy_htf_confirm = htf_context(confirm_bar, "BUY")
+    sell_htf_confirm = htf_context(confirm_bar, "SELL")
+    volatility_pct = atr_now / max(abs(float(x.close)), 1e-12) * 100
+    volatility_ok = bool(0.02 <= volatility_pct <= 4.0)
+    adx_value = float(x.adx)
+    adx_ok = bool(np.isfinite(adx_value) and adx_value >= float(min_adx))
 
     buy_checks = {
-        "Sweep below previous candle low": bool(swept_low),
-        "Close reclaimed inside reference range": bool(bullish_reclaim),
-        "Bullish rejection candle quality": bool(bullish_candle_quality),
+        "Completed candle closed above CRT range": bullish_breakout,
+        "Bullish displacement candle quality": bullish_candle_quality,
         f"{trend_label} bullish confirmation": bool(buy_trend_confirm),
-        f"{confirm_label} bullish confirmation": bool(buy_htf_confirm),
+        f"{confirm_label} bullish context": bool(buy_htf_confirm),
         "ADX / market activity filter": adx_ok,
         "Volatility acceptable": volatility_ok,
     }
     sell_checks = {
-        "Sweep above previous candle high": bool(swept_high),
-        "Close reclaimed inside reference range": bool(bearish_reclaim),
-        "Bearish rejection candle quality": bool(bearish_candle_quality),
+        "Completed candle closed below CRT range": bearish_breakout,
+        "Bearish displacement candle quality": bearish_candle_quality,
         f"{trend_label} bearish confirmation": bool(sell_trend_confirm),
-        f"{confirm_label} bearish confirmation": bool(sell_htf_confirm),
+        f"{confirm_label} bearish context": bool(sell_htf_confirm),
         "ADX / market activity filter": adx_ok,
         "Volatility acceptable": volatility_ok,
     }
-    # CRT score weights the sweep/reclaim most heavily; HTF candles confirm context.
-    weights = [25, 25, 15, 10, 15, 5, 5]
+
+    # The range break and directional candle quality are the entry conditions.
+    # HTF context, ADX and volatility affect confidence but do not all veto a setup.
+    weights = [30, 25, 10, 15, 10, 10]
     def score_checks(checks):
         return int(round(100 * sum(w for w, ok in zip(weights, checks.values()) if ok) / sum(weights)))
 
     buy_score, sell_score = score_checks(buy_checks), score_checks(sell_checks)
-    side = "WAIT"
-    score = 0
-    checks = {}
-    if bullish_reclaim and bullish_candle_quality and buy_htf_confirm and buy_score >= min_score and buy_score > sell_score:
+    side, score, checks = "WAIT", max(buy_score, sell_score), {}
+    if (bullish_breakout and bullish_candle_quality
+            and buy_score >= int(min_score) and buy_score > sell_score):
         side, score, checks = "BUY", buy_score, buy_checks
-    elif bearish_reclaim and bearish_candle_quality and sell_htf_confirm and sell_score >= min_score and sell_score > buy_score:
+    elif (bearish_breakout and bearish_candle_quality
+            and sell_score >= int(min_score) and sell_score > buy_score):
         side, score, checks = "SELL", sell_score, sell_checks
+    else:
+        checks = buy_checks if buy_score >= sell_score else sell_checks
 
     if use_session and not in_session:
         side = "WAIT"
     if not market_open:
         side = "WAIT"
-    if side == "WAIT":
-        score = 0
 
     price = float(x.close)
     closed_a = a.iloc[:-1]
@@ -386,30 +405,28 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     resistance = min(above) if above else float(risk_candles.high.tail(12).max())
 
     if side == "BUY":
-        # Stop is beyond the actual sweep wick, not an arbitrary EMA level.
-        sl = min(float(x.low), ref_low) - max(0.15 * atr_now, 0.02 * ref_range)
+        sl = min(float(x.low), ref_high) - max(0.15 * atr_now, 0.02 * ref_range)
         direction = 1
         entry_low, entry_high = price - 0.12 * atr_now, price + 0.12 * atr_now
-        crt_target = ref_high
+        crt_target = resistance if resistance > price else price + max(1.5 * atr_now, ref_range)
     elif side == "SELL":
-        sl = max(float(x.high), ref_high) + max(0.15 * atr_now, 0.02 * ref_range)
+        sl = max(float(x.high), ref_low) + max(0.15 * atr_now, 0.02 * ref_range)
         direction = -1
         entry_low, entry_high = price - 0.12 * atr_now, price + 0.12 * atr_now
-        crt_target = ref_low
+        crt_target = support if support < price else price - max(1.5 * atr_now, ref_range)
     else:
         sl = entry_low = entry_high = np.nan
         direction = 0
         crt_target = np.nan
 
     if side != "WAIT":
-        # Opposite edge of the swept reference range is supplied as a structural target.
         target_levels = [crt_target] + [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)]
         tps = adaptive_targets(price, sl, direction, atr_now, target_levels)
         rr_values = calculate_target_rrs(price, sl, tps)
         rr_text, invalidation = format_rr(rr_values[1]), sl
         grade = "A" if score >= 90 else "B" if score >= 75 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 75 else "HIGHER RISK"
-        reason = "CRT liquidity sweep + reclaim + higher-timeframe candle confirmation"
+        reason = "CRT range expansion + directional displacement; HTF context scored"
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
@@ -417,37 +434,41 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             reason = market_state
         elif use_session and not in_session:
             reason = "WAIT — OUTSIDE ENABLED TRADING SESSION"
-        elif not (bullish_reclaim or bearish_reclaim):
-            reason = "WAIT — NO CONFIRMED CRT LIQUIDITY SWEEP AND RECLAIM"
+        elif not (bullish_breakout or bearish_breakout):
+            reason = f"WAIT — NO CLOSED-CANDLE RANGE BREAK (BEST CANDIDATE {score}/100)"
+        elif not (bullish_candle_quality if bullish_breakout else bearish_candle_quality):
+            reason = f"WAIT — DISPLACEMENT CANDLE QUALITY MISSING (CANDIDATE {score}/100)"
         else:
-            reason = "WAIT — CRT CANDLE OR HIGHER-TIMEFRAME CONFIRMATION MISSING"
+            reason = f"WAIT — CANDIDATE {score}/100 BELOW SCORE THRESHOLD OR DIRECTION CONFLICT"
 
-    neutral_structure = {"bias": "CRT RANGE", "bos": None, "choch": None, "sweep": "LOW" if swept_low else "HIGH" if swept_high else None,
-                         "fvg": None, "order_block": None, "limit_reference_buy": np.nan,
-                         "limit_reference_sell": np.nan}
+    neutral_structure = {"bias": "CRT RANGE", "bos": None, "choch": None,
+                         "sweep": None, "fvg": None, "order_block": None,
+                         "limit_reference_buy": np.nan, "limit_reference_sell": np.nan}
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
         "price": price, "entry_low": entry_low, "entry_high": entry_high,
         "sl": sl, "tps": tps, "rr": rr_text, "invalidation": invalidation,
-        "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
+        "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": adx_value,
         "atr": atr_now, "support_level": support, "resistance_level": resistance,
         "target_levels": sorted(set(float(v) for v in ([crt_target] if side != "WAIT" else []) + (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v))),
-        "structure": neutral_structure, "structure_score": score, "structure_bias": "CRT BUY" if side == "BUY" else "CRT SELL" if side == "SELL" else "WAIT",
+        "structure": neutral_structure, "structure_score": score,
+        "structure_bias": "CRT BUY" if side == "BUY" else "CRT SELL" if side == "SELL" else "WAIT",
         "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
-        "limit_zone_type_buy": "CRT RANGE MIDPOINT" if side == "BUY" else None,
-        "limit_zone_type_sell": "CRT RANGE MIDPOINT" if side == "SELL" else None,
+        "limit_zone_type_buy": "CRT RANGE BREAKOUT" if side == "BUY" else None,
+        "limit_zone_type_sell": "CRT RANGE BREAKOUT" if side == "SELL" else None,
         "trend_1h": "BULLISH" if trend_bar.close > trend_bar.open else "BEARISH" if trend_bar.close < trend_bar.open else "NEUTRAL",
         "trend_4h": "BULLISH" if confirm_bar.close > confirm_bar.open else "BEARISH" if confirm_bar.close < confirm_bar.open else "NEUTRAL",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile, "trend_label": trend_label, "confirm_label": confirm_label,
         "reversal_confirmed_for": None,
-        "setup_type": "CRT BULLISH RANGE RECLAIM" if side == "BUY" else "CRT BEARISH RANGE RECLAIM" if side == "SELL" else "CRT WAIT",
+        "setup_type": "CRT BULLISH RANGE EXPANSION" if side == "BUY" else "CRT BEARISH RANGE EXPANSION" if side == "SELL" else "CRT WAIT",
         "intraday_setup_mode": None, "intraday_entry_checks": {},
         "crt_reference_high": ref_high, "crt_reference_low": ref_low,
-        "crt_swept_high": bool(swept_high), "crt_swept_low": bool(swept_low),
+        "crt_swept_high": False, "crt_swept_low": False,
         "candle_time": a.index[-2], "signal_number": None,
     }
+
 
 def fmt(v):
     return "—" if pd.isna(v) else f"{v:,.2f}"
@@ -1231,7 +1252,7 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("CANDLE RANGE THEORY (CRT): previous completed candle range sweep, reclaim back inside the range, rejection-candle quality and higher-timeframe candle confirmation. No trend-following or SMC engine is active.")
+st.sidebar.caption("CANDLE RANGE THEORY (CRT): completed-candle range expansion, directional displacement quality and higher-timeframe context. Sweep and reclaim are not used. No trend-following or SMC engine is active.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1429,11 +1450,15 @@ if st.session_state.get("signal_signature") != signature:
             and signal["side"] in ("BUY", "SELL") and signal.get("market_open", False)
             and not st.session_state.get("_afg_data_is_fallback", False)):
         try:
-            if not supabase_ready():
-                raise RuntimeError("Supabase is required; new signal publication is blocked.")
-            persisted = persist_market_snapshot(signal, profile, valid_minutes)
-            if not persisted:
-                raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
+            if supabase_ready():
+                persisted = persist_market_snapshot(signal, profile, valid_minutes)
+                if not persisted:
+                    raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
+            else:
+                # Dashboard-only fallback: preserve a valid real-data setup.
+                # Durable history and duplicate-safe Telegram outbox need Supabase.
+                signal["entry_type"] = "MARKET"
+                signal["entry_price"] = float(signal["price"])
         except Exception as db_exc:
             st.session_state["supabase_error"] = str(db_exc)
             signal["side"] = "WAIT"
@@ -1499,7 +1524,20 @@ if st.session_state.get("signal_signature") != signature:
         message = telegram_signal_message(signal, selected_type, selected_entry,
                                            selected_sl, selected_tps, entry_note)
         signal_key = st.session_state.get("active_signal_key")
-        ok, message_result = telegram_outbox_send(signal_key, message) if signal_key else (False, "Missing persisted signal key.")
+        if not signal_key:
+            ok, message_result = False, "Missing signal key; Telegram delivery blocked."
+        elif supabase_ready():
+            ok, message_result = telegram_outbox_send(signal_key, message)
+        else:
+            # Session-level duplicate guard only; durable deduplication requires CRT Supabase.
+            sent_keys = st.session_state.setdefault("_afg_local_telegram_sent", set())
+            if signal_key in sent_keys:
+                ok, message_result = False, "Already sent in this app session; duplicate blocked."
+            else:
+                ok, message_result = send_telegram(message)
+                if ok:
+                    sent_keys.add(signal_key)
+                message_result = str(message_result) + " (session-only duplicate guard; connect CRT Supabase for durable protection)"
         st.session_state["telegram_market_status"] = (ok, message_result)
         st.session_state["telegram_limit_status"] = (False, "Only one entry type is published; no second alert.")
     else:
@@ -1663,7 +1701,7 @@ else:
 if supabase_ready():
     st.sidebar.success("Supabase credentials loaded")
 else:
-    st.sidebar.warning("CRT database is not connected. Add CRT_SUPABASE_URL, CRT_SUPABASE_KEY and CRT_SUPABASE_SERVICE_ROLE_KEY for an independent CRT database. Do not use the Rule-Based app database.")
+    st.sidebar.warning("CRT database is not connected. Valid setups can display from live candles, but permanent signal history and duplicate-safe Telegram delivery require CRT_SUPABASE_URL, CRT_SUPABASE_KEY and CRT_SUPABASE_SERVICE_ROLE_KEY. Use an independent CRT database.")
 if st.session_state.get("supabase_error"):
     st.warning("Supabase persistence error: " + html.escape(st.session_state["supabase_error"]))
 if not signal.get("market_open", False):
@@ -1744,8 +1782,8 @@ with st.expander("Show CRT signal confirmation checklist"):
         for name, passed in signal["checks"].items():
             st.write(("✅ " if passed else "❌ ") + name)
     else:
-        st.write("No trade: the CRT sweep, reclaim, candle-quality or higher-timeframe confirmation is missing.")
-    st.caption("CRT-only logic: a completed candle must sweep the previous completed candle high or low, close back inside that range, form a directional rejection candle, and receive higher-timeframe candle confirmation. The score measures setup strength, not win probability.")
+        st.write("No trade: a completed-candle range break or directional displacement quality is missing, or the score/session/market filter is not satisfied.")
+    st.caption("CRT-only logic: a completed candle must close beyond the recent four-candle range with directional displacement. Sweep and reclaim are removed from signal conditions. Higher-timeframe context, ADX and volatility contribute to score; the score measures setup strength, not win probability.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
@@ -1859,11 +1897,13 @@ if btc_signal is not None:
         _btc_persisted = None
         if not _btc_recovered and btc_signal["side"] in ("BUY", "SELL"):
             try:
-                if not supabase_ready():
-                    raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
-                _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
-                if not _btc_persisted:
-                    raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
+                if supabase_ready():
+                    _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
+                    if not _btc_persisted:
+                        raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
+                else:
+                    btc_signal["entry_type"] = "MARKET"
+                    btc_signal["entry_price"] = float(btc_signal["price"])
             except Exception as _btc_db_exc:
                 st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
                 btc_signal["side"] = "WAIT"
@@ -1887,7 +1927,11 @@ if btc_signal is not None:
         else:
             st.session_state["_afg_btc_signal_generated_at"] = datetime.now(timezone.utc)
             st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=valid_minutes)
-            st.session_state["_afg_btc_active_signal_key"] = None
+            st.session_state["_afg_btc_active_signal_key"] = (
+                make_signal_key(profile, btc_signal["side"], btc_signal["candle_time"],
+                                asset="BTC/USD")
+                if btc_signal["side"] in ("BUY", "SELL") else None
+            )
 
         _btc_key = st.session_state.get("_afg_btc_active_signal_key")
         if CRT_TELEGRAM_ENABLED and btc_signal["side"] in ("BUY", "SELL") and _btc_key:
@@ -1900,7 +1944,17 @@ if btc_signal is not None:
             _btc_message = telegram_signal_message(btc_signal, _btc_type, _btc_entry,
                                                     float(btc_signal["sl"]), btc_signal["tps"], _btc_note)
             _btc_message = _btc_message.replace("XAU/USD", "BTC/USD").replace("AFG GOLD", "AFG GOLD / BTC")
-            _btc_ok, _btc_msg_result = telegram_outbox_send(_btc_key, _btc_message)
+            if supabase_ready():
+                _btc_ok, _btc_msg_result = telegram_outbox_send(_btc_key, _btc_message)
+            else:
+                _btc_sent_keys = st.session_state.setdefault("_afg_local_telegram_sent", set())
+                if _btc_key in _btc_sent_keys:
+                    _btc_ok, _btc_msg_result = False, "Already sent in this app session; duplicate blocked."
+                else:
+                    _btc_ok, _btc_msg_result = send_telegram(_btc_message)
+                    if _btc_ok:
+                        _btc_sent_keys.add(_btc_key)
+                    _btc_msg_result = str(_btc_msg_result) + " (session-only duplicate guard; connect CRT Supabase for durable protection)"
             st.session_state["_afg_btc_telegram_status"] = (_btc_ok, _btc_msg_result)
         elif btc_signal["side"] not in ("BUY", "SELL"):
             st.session_state["_afg_btc_telegram_status"] = (False, "No new BTC BUY/SELL signal; no Telegram alert sent.")
