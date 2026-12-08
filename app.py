@@ -10,13 +10,13 @@ import hashlib
 import time
 
 # ============================================================
-# AFG GOLD | CRT STRATEGY
+# AFG GOLD | SHADOW STRATEGY
 # One-file Streamlit app. Data: Twelve Data (XAU/USD).
 # Signals are decision support, not financial advice.
 # ============================================================
 
 st.set_page_config(
-    page_title="AFG GOLD | CRT XAUUSD + BTCUSD",
+    page_title="AFG GOLD | SHADOW XAUUSD + BTCUSD",
     page_icon="🟡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -283,150 +283,159 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
-                 entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD"):
-    """CRT engine: completed-range expansion, directional displacement and multi-timeframe context.
+                 entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD",
+                 shadow_h4_df=None, shadow_d1_df=None):
+    """Shadow setup: liquidity sweep/reclaim + BOS + FVG + premium/discount.
 
-    Sweep and reclaim are deliberately not used. A directional setup is considered
-    when a completed entry candle closes beyond the recent four-candle range with
-    adequate candle quality. Higher-timeframe context contributes to score rather
-    than acting as an absolute veto.
+    Uses completed entry candles. No additional higher-timeframe alignment gate.
+    No order is placed automatically.
     """
-    a, b, c = add_indicators(entry_df), add_indicators(trend_df), add_indicators(confirm_df)
-    if min(len(a), len(b), len(c)) < 10:
-        raise ValueError("Not enough historical candles for CRT calculations.")
+    a = add_indicators(entry_df)
+    t = add_indicators(trend_df)
+    q = add_indicators(confirm_df)
+    if min(len(a), len(t), len(q)) < 10:
+        raise ValueError("Not enough historical candles for Shadow strategy calculations.")
 
-    # Ignore the still-forming latest candle on every timeframe.
     x = a.iloc[-2]
-    ref_window = a.iloc[-6:-2]  # four completed candles immediately before x
-    trend_bar, confirm_bar = b.iloc[-2], c.iloc[-2]
+    closed = a.iloc[:-1]
+    if len(closed) < 25:
+        raise ValueError("Shadow strategy needs at least 25 completed entry candles.")
+    prior5 = closed.iloc[-6:-1]
+    prior20 = closed.iloc[-21:-1]
+    if len(prior5) < 5 or len(prior20) < 20:
+        raise ValueError("Not enough completed candles for Shadow liquidity and dealing-range analysis.")
+
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-
-    atr_now = float(x.atr)
-    if not np.isfinite(atr_now) or atr_now <= 0:
+    price = float(x.close)
+    volatility = float(x.atr)
+    if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated from completed candles.")
-    ref_high = float(pd.to_numeric(ref_window["high"], errors="coerce").max())
-    ref_low = float(pd.to_numeric(ref_window["low"], errors="coerce").min())
-    ref_range = ref_high - ref_low
-    if not np.isfinite(ref_range) or ref_range <= 0:
-        raise ValueError("CRT reference range is invalid.")
 
-    candle_range = max(float(x.high - x.low), 1e-12)
-    body_ratio = abs(float(x.close - x.open)) / candle_range
-    close_location = float(x.close - x.low) / candle_range
+    # Liquidity sweep: detect a run-and-reclaim in the latest five completed candles.
+    # BOS is then evaluated on the latest completed candle, allowing sweep -> structure break sequence.
+    sweep_buffer = max(0.02 * volatility, 1e-9)
+    recent_sweeps = closed.tail(5)
+    bullish_sweep = False
+    bearish_sweep = False
+    bullish_sweep_low = np.nan
+    bearish_sweep_high = np.nan
+    bullish_sweep_pos = None
+    bearish_sweep_pos = None
+    for pos in range(max(5, len(closed) - 5), len(closed)):
+        bar = closed.iloc[pos]
+        prior = closed.iloc[pos-5:pos]
+        if len(prior) < 5:
+            continue
+        prior_low_i = float(prior.low.min())
+        prior_high_i = float(prior.high.max())
+        if float(bar.low) < prior_low_i - sweep_buffer and float(bar.close) > prior_low_i and float(bar.close) > float(bar.open):
+            bullish_sweep, bullish_sweep_low, bullish_sweep_pos = True, float(bar.low), pos
+        if float(bar.high) > prior_high_i + sweep_buffer and float(bar.close) < prior_high_i and float(bar.close) < float(bar.open):
+            bearish_sweep, bearish_sweep_high, bearish_sweep_pos = True, float(bar.high), pos
 
-    # Range expansion: require the completed candle to close beyond the range.
-    # The small ATR buffer avoids counting marginal closes at the boundary.
-    breakout_buffer = max(0.02 * atr_now, 1e-9)
-    bullish_breakout = bool(float(x.close) > ref_high + breakout_buffer and float(x.close) > float(x.open))
-    bearish_breakout = bool(float(x.close) < ref_low - breakout_buffer and float(x.close) < float(x.open))
+    # BOS: latest completed candle closes beyond the local swing formed after the sweep.
+    if bullish_sweep and bullish_sweep_pos is not None:
+        post_sweep = closed.iloc[bullish_sweep_pos+1:-1]
+        bos_buy_level = float(post_sweep.high.max()) if len(post_sweep) else float(closed.iloc[-11:-1].high.max())
+    else:
+        bos_buy_level = float(closed.iloc[-11:-1].high.max())
+    if bearish_sweep and bearish_sweep_pos is not None:
+        post_sweep = closed.iloc[bearish_sweep_pos+1:-1]
+        bos_sell_level = float(post_sweep.low.min()) if len(post_sweep) else float(closed.iloc[-11:-1].low.min())
+    else:
+        bos_sell_level = float(closed.iloc[-11:-1].low.min())
+    bullish_bos = bool(price > bos_buy_level)
+    bearish_bos = bool(price < bos_sell_level)
 
-    # Displacement quality: directional body and close positioned toward candle edge.
-    bullish_candle_quality = bool(close_location >= 0.52 and body_ratio >= 0.22)
-    bearish_candle_quality = bool(close_location <= 0.48 and body_ratio >= 0.22)
+    # Three-candle fair-value gap, using the current completed candle and two candles back.
+    two_back = closed.iloc[-3]
+    bullish_fvg = bool(float(x.low) > float(two_back.high))
+    bearish_fvg = bool(float(x.high) < float(two_back.low))
+    if bullish_fvg:
+        fvg_low, fvg_high = float(two_back.high), float(x.low)
+    elif bearish_fvg:
+        fvg_low, fvg_high = float(x.high), float(two_back.low)
+    else:
+        fvg_low = fvg_high = np.nan
 
-    def candle_direction(bar, side):
-        bar_range = max(float(bar.high - bar.low), 1e-12)
-        loc = float(bar.close - bar.low) / bar_range
-        if side == "BUY":
-            return bool(bar.close > bar.open and loc >= 0.45)
-        return bool(bar.close < bar.open and loc <= 0.55)
+    # Premium/discount is measured against the last 20 completed entry candles.
+    dealing_high = float(prior20.high.max())
+    dealing_low = float(prior20.low.min())
+    dealing_mid = (dealing_high + dealing_low) / 2.0
+    in_discount = price <= dealing_mid
+    in_premium = price >= dealing_mid
 
-    def htf_context(bar, side):
-        # Use trend structure as context, not candle colour alone.
-        close = float(bar.close)
-        e20 = float(bar.ema20)
-        e50 = float(bar.ema50)
-        if side == "BUY":
-            return bool((close > e20 and e20 >= e50) or candle_direction(bar, "BUY"))
-        return bool((close < e20 and e20 <= e50) or candle_direction(bar, "SELL"))
-
-    buy_trend_confirm = candle_direction(trend_bar, "BUY")
-    sell_trend_confirm = candle_direction(trend_bar, "SELL")
-    buy_htf_confirm = htf_context(confirm_bar, "BUY")
-    sell_htf_confirm = htf_context(confirm_bar, "SELL")
-    volatility_pct = atr_now / max(abs(float(x.close)), 1e-12) * 100
-    volatility_ok = bool(0.02 <= volatility_pct <= 4.0)
     adx_value = float(x.adx)
     adx_ok = bool(np.isfinite(adx_value) and adx_value >= float(min_adx))
+    volatility_pct = volatility / max(abs(price), 1e-12) * 100
+    volatility_ok = bool(0.02 <= volatility_pct <= 4.0)
 
     buy_checks = {
-        "Completed candle closed above CRT range": bullish_breakout,
-        "Bullish displacement candle quality": bullish_candle_quality,
-        f"{trend_label} bullish confirmation": bool(buy_trend_confirm),
-        f"{confirm_label} bullish context": bool(buy_htf_confirm),
-        "ADX / market activity filter": adx_ok,
-        "Volatility acceptable": volatility_ok,
+        "Bullish liquidity sweep and reclaim": bullish_sweep,
+        "Bullish break of structure (BOS)": bullish_bos,
+        "Bullish fair value gap (FVG)": bullish_fvg,
+        "Price in discount": in_discount,
     }
     sell_checks = {
-        "Completed candle closed below CRT range": bearish_breakout,
-        "Bearish displacement candle quality": bearish_candle_quality,
-        f"{trend_label} bearish confirmation": bool(sell_trend_confirm),
-        f"{confirm_label} bearish context": bool(sell_htf_confirm),
-        "ADX / market activity filter": adx_ok,
-        "Volatility acceptable": volatility_ok,
+        "Bearish liquidity sweep and reclaim": bearish_sweep,
+        "Bearish break of structure (BOS)": bearish_bos,
+        "Bearish fair value gap (FVG)": bearish_fvg,
+        "Price in premium": in_premium,
     }
-
-    # The range break and directional candle quality are the entry conditions.
-    # HTF context, ADX and volatility affect confidence but do not all veto a setup.
-    weights = [30, 25, 10, 15, 10, 10]
+    weights = [25, 25, 25, 25]
     def score_checks(checks):
         return int(round(100 * sum(w for w, ok in zip(weights, checks.values()) if ok) / sum(weights)))
-
     buy_score, sell_score = score_checks(buy_checks), score_checks(sell_checks)
-    side, score, checks = "WAIT", max(buy_score, sell_score), {}
-    if (bullish_breakout and bullish_candle_quality
-            and buy_score >= int(min_score) and buy_score > sell_score):
+
+    side, score = "WAIT", max(buy_score, sell_score)
+    checks = buy_checks if buy_score >= sell_score else sell_checks
+    if bullish_sweep and bullish_bos and bullish_fvg and in_discount:
         side, score, checks = "BUY", buy_score, buy_checks
-    elif (bearish_breakout and bearish_candle_quality
-            and sell_score >= int(min_score) and sell_score > buy_score):
+    elif bearish_sweep and bearish_bos and bearish_fvg and in_premium:
         side, score, checks = "SELL", sell_score, sell_checks
-    else:
-        checks = buy_checks if buy_score >= sell_score else sell_checks
 
     if use_session and not in_session:
         side = "WAIT"
     if not market_open:
         side = "WAIT"
 
-    price = float(x.close)
-    closed_a = a.iloc[:-1]
-    risk_candles = closed_a.tail(20)
-    if len(risk_candles) < 5:
-        raise ValueError("Not enough completed candles to calculate CRT risk levels.")
-    lows = pd.to_numeric(closed_a["low"], errors="coerce").to_numpy(dtype=float)
-    highs = pd.to_numeric(closed_a["high"], errors="coerce").to_numpy(dtype=float)
-    pivot_lows = [lows[i] for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
-    pivot_highs = [highs[i] for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
-    below = [v for v in pivot_lows[-30:] if v < price]
-    above = [v for v in pivot_highs[-30:] if v > price]
-    support = max(below) if below else float(risk_candles.low.tail(12).min())
-    resistance = min(above) if above else float(risk_candles.high.tail(12).max())
+    lows = pd.to_numeric(closed.low, errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(closed.high, errors="coerce").to_numpy(dtype=float)
+    pivot_lows = [lows[i] for i in range(2, len(lows)-2)
+                  if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
+    pivot_highs = [highs[i] for i in range(2, len(highs)-2)
+                   if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
+    supports = [v for v in pivot_lows[-30:] if v < price]
+    resistances = [v for v in pivot_highs[-30:] if v > price]
+    support = max(supports) if supports else float(prior20.low.min())
+    resistance = min(resistances) if resistances else float(prior20.high.max())
 
     if side == "BUY":
-        sl = min(float(x.low), ref_high) - max(0.15 * atr_now, 0.02 * ref_range)
+        sweep_extreme = float(bullish_sweep_low if np.isfinite(bullish_sweep_low) else x.low)
+        sl = min(sweep_extreme, fvg_low if np.isfinite(fvg_low) else sweep_extreme) - max(0.15 * volatility, 1e-9)
         direction = 1
-        entry_low, entry_high = price - 0.12 * atr_now, price + 0.12 * atr_now
-        crt_target = resistance if resistance > price else price + max(1.5 * atr_now, ref_range)
+        entry_low, entry_high = (fvg_low, fvg_high) if np.isfinite(fvg_low) else (price - 0.12 * volatility, price + 0.12 * volatility)
+        target_levels = [v for v in pivot_highs[-30:] if v > price] + ([resistance] if resistance > price else [])
     elif side == "SELL":
-        sl = max(float(x.high), ref_low) + max(0.15 * atr_now, 0.02 * ref_range)
+        sweep_extreme = float(bearish_sweep_high if np.isfinite(bearish_sweep_high) else x.high)
+        sl = max(sweep_extreme, fvg_high if np.isfinite(fvg_high) else sweep_extreme) + max(0.15 * volatility, 1e-9)
         direction = -1
-        entry_low, entry_high = price - 0.12 * atr_now, price + 0.12 * atr_now
-        crt_target = support if support < price else price - max(1.5 * atr_now, ref_range)
+        entry_low, entry_high = (fvg_low, fvg_high) if np.isfinite(fvg_low) else (price - 0.12 * volatility, price + 0.12 * volatility)
+        target_levels = [v for v in pivot_lows[-30:] if v < price] + ([support] if support < price else [])
     else:
         sl = entry_low = entry_high = np.nan
         direction = 0
-        crt_target = np.nan
+        target_levels = []
 
     if side != "WAIT":
-        target_levels = [crt_target] + [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)]
-        tps = adaptive_targets(price, sl, direction, atr_now, target_levels)
+        tps = adaptive_targets(price, sl, direction, volatility, target_levels)
         rr_values = calculate_target_rrs(price, sl, tps)
         rr_text, invalidation = format_rr(rr_values[1]), sl
-        grade = "A" if score >= 90 else "B" if score >= 75 else "C"
-        risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 75 else "HIGHER RISK"
-        reason = "CRT range expansion + directional displacement; HTF context scored"
+        grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 70 else "C"
+        risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 70 else "HIGHER RISK"
+        reason = "Shadow setup confirmed: sweep + BOS + FVG + premium/discount"
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
@@ -434,38 +443,45 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             reason = market_state
         elif use_session and not in_session:
             reason = "WAIT — OUTSIDE ENABLED TRADING SESSION"
-        elif not (bullish_breakout or bearish_breakout):
-            reason = f"WAIT — NO CLOSED-CANDLE RANGE BREAK (BEST CANDIDATE {score}/100)"
-        elif not (bullish_candle_quality if bullish_breakout else bearish_candle_quality):
-            reason = f"WAIT — DISPLACEMENT CANDLE QUALITY MISSING (CANDIDATE {score}/100)"
         else:
-            reason = f"WAIT — CANDIDATE {score}/100 BELOW SCORE THRESHOLD OR DIRECTION CONFLICT"
+            reason = f"WAIT — SHADOW CONDITIONS INCOMPLETE (BEST CANDIDATE {score}/100)"
 
-    neutral_structure = {"bias": "CRT RANGE", "bos": None, "choch": None,
-                         "sweep": None, "fvg": None, "order_block": None,
-                         "limit_reference_buy": np.nan, "limit_reference_sell": np.nan}
+    structure = {
+        "bias": "BULLISH" if bullish_sweep else "BEARISH" if bearish_sweep else "NEUTRAL",
+        "bos": "BULLISH" if bullish_bos else "BEARISH" if bearish_bos else None,
+        "choch": None,
+        "sweep": "LOW SWEEP" if bullish_sweep else "HIGH SWEEP" if bearish_sweep else None,
+        "fvg": {"low": fvg_low, "high": fvg_high} if np.isfinite(fvg_low) and np.isfinite(fvg_high) else None,
+        "order_block": None,
+        "dealing_range": {"low": dealing_low, "high": dealing_high, "mid": dealing_mid},
+        "premium_discount": "DISCOUNT" if in_discount else "PREMIUM",
+        "limit_reference_buy": fvg_low if bullish_fvg else np.nan,
+        "limit_reference_sell": fvg_high if bearish_fvg else np.nan,
+    }
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
         "price": price, "entry_low": entry_low, "entry_high": entry_high,
         "sl": sl, "tps": tps, "rr": rr_text, "invalidation": invalidation,
         "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": adx_value,
-        "atr": atr_now, "support_level": support, "resistance_level": resistance,
-        "target_levels": sorted(set(float(v) for v in ([crt_target] if side != "WAIT" else []) + (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v))),
-        "structure": neutral_structure, "structure_score": score,
-        "structure_bias": "CRT BUY" if side == "BUY" else "CRT SELL" if side == "SELL" else "WAIT",
-        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
-        "limit_zone_type_buy": "CRT RANGE BREAKOUT" if side == "BUY" else None,
-        "limit_zone_type_sell": "CRT RANGE BREAKOUT" if side == "SELL" else None,
-        "trend_1h": "BULLISH" if trend_bar.close > trend_bar.open else "BEARISH" if trend_bar.close < trend_bar.open else "NEUTRAL",
-        "trend_4h": "BULLISH" if confirm_bar.close > confirm_bar.open else "BEARISH" if confirm_bar.close < confirm_bar.open else "NEUTRAL",
+        "atr": volatility, "support_level": support, "resistance_level": resistance,
+        "target_levels": sorted(set(float(v) for v in target_levels if np.isfinite(v))),
+        "structure": structure, "structure_score": score,
+        "structure_bias": "SHADOW BUY" if side == "BUY" else "SHADOW SELL" if side == "SELL" else "SHADOW WAIT",
+        "limit_reference_buy": fvg_low if bullish_fvg else np.nan,
+        "limit_reference_sell": fvg_high if bearish_fvg else np.nan,
+        "limit_zone_type_buy": "BULLISH FVG" if bullish_fvg else None,
+        "limit_zone_type_sell": "BEARISH FVG" if bearish_fvg else None,
+        "trend_1h": "BULLISH" if float(t.iloc[-2].ema20) > float(t.iloc[-2].ema50) else "BEARISH" if float(t.iloc[-2].ema20) < float(t.iloc[-2].ema50) else "NEUTRAL",
+        "trend_4h": "BULLISH" if float(q.iloc[-2].ema20) > float(q.iloc[-2].ema50) else "BEARISH" if float(q.iloc[-2].ema20) < float(q.iloc[-2].ema50) else "NEUTRAL",
+        "trend_d1": "NOT USED",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile, "trend_label": trend_label, "confirm_label": confirm_label,
         "reversal_confirmed_for": None,
-        "setup_type": "CRT BULLISH RANGE EXPANSION" if side == "BUY" else "CRT BEARISH RANGE EXPANSION" if side == "SELL" else "CRT WAIT",
+        "setup_type": "SHADOW LIQUIDITY SWEEP + BOS + FVG" if side in ("BUY", "SELL") else "SHADOW WAIT",
         "intraday_setup_mode": None, "intraday_entry_checks": {},
-        "crt_reference_high": ref_high, "crt_reference_low": ref_low,
-        "crt_swept_high": False, "crt_swept_low": False,
+        "crt_reference_high": np.nan, "crt_reference_low": np.nan,
+        "crt_swept_high": bearish_sweep, "crt_swept_low": bullish_sweep,
         "candle_time": a.index[-2], "signal_number": None,
     }
 
@@ -1221,7 +1237,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
-        f"Strategy: CANDLE RANGE THEORY (CRT)\n"
+        f"Strategy: SHADOW STRATEGY\n"
         f"Validity: {validity} minutes\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -1233,7 +1249,7 @@ if api_key_secret:
     st.sidebar.success("Twelve Data API key loaded from Secrets")
 st.sidebar.markdown("### STRATEGY SETTINGS")
 profile = st.sidebar.selectbox("Trading profile", ["Scalping", "Intraday", "Swing"], index=1)
-min_score = st.sidebar.slider("Minimum signal score", 40, 100, 40, 1)
+min_score = 0  # Shadow core conditions are evaluated directly; no added score threshold.
 min_adx = st.sidebar.slider(
     "Minimum ADX trend strength", 10, 35,
     {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
@@ -1252,7 +1268,7 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("CANDLE RANGE THEORY (CRT): completed-candle range expansion, directional displacement quality and higher-timeframe context. Sweep and reclaim are not used. No trend-following or SMC engine is active.")
+st.sidebar.caption("SHADOW: liquidity sweep/reclaim + BOS + FVG + premium/discount. Conditions use completed real candles.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1288,7 +1304,7 @@ if _last_check_label:
 # ----------------------- header -----------------------------
 
 st.markdown("<div style='font-size:30px;font-weight:900;color:#eee2ff'>🟡 AFG GOLD</div>", unsafe_allow_html=True)
-st.markdown("<div class='small-muted'>CANDLE RANGE THEORY (CRT) · XAU/USD + BTC/USD</div>", unsafe_allow_html=True)
+st.markdown("<div class='small-muted'>SHADOW STRATEGY · XAU/USD + BTC/USD</div>", unsafe_allow_html=True)
 st.write("")
 session_statuses = market_session_statuses(datetime.now(timezone.utc))
 
@@ -1324,7 +1340,7 @@ if not api_key:
     st.stop()
 
 try:
-    with st.spinner("Loading XAU/USD candles and checking CRT range conditions..."):
+    with st.spinner("Loading XAU/USD candles and checking Shadow strategy conditions..."):
         profile_timeframes = {
             "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
             "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
@@ -1773,17 +1789,18 @@ m1.metric("XAU/USD", fmt(signal["price"]))
 m2.metric(f"{signal['entry_label']} ADX", f"{signal['adx']:.1f}")
 m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
 m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
-t1, t2 = st.columns(2)
-t1.metric(f"{signal['trend_label']} CANDLE", signal["trend_1h"])
-t2.metric(f"{signal['confirm_label']} CANDLE", signal["trend_4h"])
+t1, t2, t3 = st.columns(3)
+t1.metric("TREND", signal["trend_1h"])
+t2.metric("CONTEXT", signal["trend_4h"])
+t3.metric("D1 FILTER", "NOT USED")
 
-with st.expander("Show CRT signal confirmation checklist"):
+with st.expander("Show Shadow signal confirmation checklist"):
     if signal["checks"]:
         for name, passed in signal["checks"].items():
             st.write(("✅ " if passed else "❌ ") + name)
     else:
-        st.write("No trade: a completed-candle range break or directional displacement quality is missing, or the score/session/market filter is not satisfied.")
-    st.caption("CRT-only logic: a completed candle must close beyond the recent four-candle range with directional displacement. Sweep and reclaim are removed from signal conditions. Higher-timeframe context, ADX and volatility contribute to score; the score measures setup strength, not win probability.")
+        st.write("No trade: one or more required Shadow conditions are missing, or the session/market filter is not satisfied.")
+    st.caption("Shadow conditions: liquidity sweep/reclaim, BOS, FVG and premium/discount. No D1/H4 alignment or score threshold is imposed.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
@@ -1828,11 +1845,13 @@ try:
         _btc_entry_data = get_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
         _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
         _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
+        _btc_shadow_h4 = _btc_trend_data if _btc_trend_tf == "4h" else _btc_confirm_data if _btc_confirm_tf == "4h" else get_candles(api_key, "4h", 300, symbol="BTC/USD")
+        _btc_shadow_d1 = _btc_trend_data if _btc_trend_tf == "1day" else _btc_confirm_data if _btc_confirm_tf == "1day" else get_candles(api_key, "1day", 300, symbol="BTC/USD")
         btc_signal = build_signal(
             _btc_entry_data, _btc_trend_data, _btc_confirm_data,
             min_adx, min_score, use_session,
             _btc_entry_label, _btc_trend_label, _btc_confirm_label,
-            profile, asset="BTC/USD"
+            profile, asset="BTC/USD", shadow_h4_df=_btc_shadow_h4, shadow_d1_df=_btc_shadow_d1
         )
 except Exception as btc_data_exc:
     st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
